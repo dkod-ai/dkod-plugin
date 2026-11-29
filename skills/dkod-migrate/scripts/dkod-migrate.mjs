@@ -1,11 +1,11 @@
 // Built by packages/dkoder-plugin/scripts/build-migrate.ts from dkod-app. Do not edit: run `bun run --cwd packages/dkoder-plugin build:migrate`.
 import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash5 } from "node:crypto";
+import { createHash as createHash6 } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname as dirname2, join as join15 } from "node:path";
+import { dirname as dirname2, join as join16 } from "node:path";
 
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 
 var APP_MAP = {
   kind: "app.map",
@@ -3091,7 +3091,420 @@ export async function restartApp(): Promise<void> {
 }
 `;
 
+import { createHash as createHash3 } from "node:crypto";
+
+var isJson = (text) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
 var join6 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var VERIFY_FILE = ".dkod/verify.json";
+var MAX_ROUTES = 60;
+var MAX_BROWSER_PAGES = 15;
+var PARALLEL2 = 8;
+var BROWSER_SCRIPT = ".dkod-verify-browser.mjs";
+var PLAYWRIGHT_HINT = "bun add -d @playwright/test && bunx playwright install chromium";
+var SAMPLE_SOURCE = /useState\(\s*["']asking the API["']\s*\)/;
+var SAMPLE_TEXT = /^(?:asking the API|no answer: .*)$/m;
+function previousVerify(dir, io) {
+  const out = { routes: [], websocket: [], cron: [] };
+  let parsed = {};
+  try {
+    parsed = JSON.parse(io.readFile(join6(dir, VERIFY_FILE)) ?? "{}");
+  } catch {
+    parsed = {};
+  }
+  if (Array.isArray(parsed.routes))
+    out.routes = parsed.routes.filter((r) => typeof r === "string" && r.startsWith("/"));
+  if (Array.isArray(parsed.websocket))
+    out.websocket = parsed.websocket.filter((r) => typeof r === "string");
+  if (Array.isArray(parsed.cron))
+    out.cron = parsed.cron.filter((r) => typeof r === "string");
+  return out;
+}
+function verifyRoutes(found) {
+  const out = new Set(["/"]);
+  for (const r of found) {
+    if (r.relative)
+      continue;
+    if (r.method !== "GET" && r.method !== "ANY")
+      continue;
+    if (/[:*[\]{}<>$]/.test(r.path))
+      continue;
+    out.add(r.path);
+  }
+  return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
+}
+var ROUTE_SKIP = [".git", "node_modules", "dist", "build", "out", "public", ".dkod"];
+function staticRoutes(dir, io) {
+  if (!staticApp(dir, io))
+    return [];
+  const out = new Set(["/"]);
+  const add = (p) => {
+    if (p.startsWith("/") && !p.startsWith("//") && !/[\s{}<>]/.test(p))
+      out.add(p);
+  };
+  const nginx = io.readFile(join6(dir, "nginx.conf")) ?? "";
+  for (const m of nginx.matchAll(/location\s+(?:=\s*)?(?:\^~\s*)?(\/[^\s{]*)/g))
+    add(m[1]);
+  const output = staticOutputDir(dir, io);
+  if (output !== null) {
+    for (const f of io.walk(join6(dir, output), [])) {
+      if (f === "index.html")
+        continue;
+      if (f.endsWith("/index.html"))
+        add(`/${f.slice(0, -"index.html".length).replace(/\/$/, "")}`);
+      else if (f.endsWith(".html"))
+        add(`/${f.slice(0, -5)}`);
+      else if (f === "robots.txt" || f === "sitemap.xml" || f === "sitemap.txt")
+        add(`/${f}`);
+    }
+    const sitemap = io.readFile(join6(dir, `${output}/sitemap.xml`));
+    if (sitemap !== null) {
+      for (const m of sitemap.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)) {
+        try {
+          add(new URL(m[1], "http://x").pathname);
+        } catch {}
+      }
+    }
+  }
+  for (const f of io.walk(dir, ROUTE_SKIP)) {
+    if (!/\.(?:tsx?|jsx?|vue|svelte|astro|html)$/.test(f))
+      continue;
+    const text = io.readFile(join6(dir, f)) ?? "";
+    for (const m of text.matchAll(/\bpath\s*[:=]\s*["'](\/[^"'\s]*)["']/g))
+      add(m[1]);
+  }
+  return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
+}
+function pageRoutes(routes) {
+  return routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:\/|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r)).slice(0, MAX_BROWSER_PAGES);
+}
+function isSamplePage(source, renderedText) {
+  if (source !== null && SAMPLE_SOURCE.test(source))
+    return true;
+  return renderedText !== undefined && SAMPLE_TEXT.test(renderedText.trim());
+}
+function browserFailures(pages) {
+  const out = [];
+  for (const p of pages) {
+    if (p.status === null || p.status >= 400)
+      out.push({ route: p.route, why: `the browser got ${p.status === null ? "no answer" : String(p.status)}` });
+    for (const e of p.errors.slice(0, 3))
+      out.push({ route: p.route, why: `console error: ${e.slice(0, 200)}` });
+    for (const c of p.calls.slice(0, 5))
+      out.push({ route: p.route, why: `the page called ${c.url} and got ${String(c.status)}` });
+    if (p.status !== null && p.status < 400 && p.text.trim() === "")
+      out.push({ route: p.route, why: "the page is blank" });
+    if (isSamplePage(null, p.text))
+      out.push({ route: p.route, why: "the page is still the template's sample page" });
+  }
+  return out;
+}
+var BROWSER_SOURCE = `const [base, routesJson] = process.argv.slice(2);
+let pw = null;
+for (const name of ["playwright", "@playwright/test"]) {
+  try { pw = await import(name); break; } catch {}
+}
+if (pw === null || pw.chromium === undefined) { console.log(JSON.stringify({ missing: "playwright" })); process.exit(0); }
+let browser;
+try { browser = await pw.chromium.launch(); } catch (e) { console.log(JSON.stringify({ missing: "chromium", why: String(e && e.message || e).slice(0, 300) })); process.exit(0); }
+const origin = new URL(base).origin;
+const pages = [];
+for (const route of JSON.parse(routesJson)) {
+  const page = await browser.newPage();
+  const errors = [];
+  const calls = [];
+  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+  page.on("pageerror", (e) => errors.push(String(e && e.message || e)));
+  page.on("response", (r) => {
+    const t = r.request().resourceType();
+    if ((t === "fetch" || t === "xhr") && r.status() >= 400 && new URL(r.url()).origin === origin) calls.push({ url: new URL(r.url()).pathname, status: r.status() });
+  });
+  let status = null;
+  try {
+    const res = await page.goto(base + route, { waitUntil: "networkidle", timeout: 30000 });
+    status = res ? res.status() : null;
+  } catch (e) { errors.push("load: " + String(e && e.message || e)); }
+  let text = "";
+  try { text = (await page.evaluate(() => document.body ? document.body.innerText : "")).slice(0, 2000); } catch {}
+  pages.push({ route, status, errors, calls, text });
+  await page.close();
+}
+await browser.close();
+console.log(JSON.stringify({ pages }));
+`;
+var HEALTH = new Set(["/healthz", "/readyz", "/livez"]);
+var BOTH_5XX_PASSES = false;
+function routeVerdict(route, dk, original, dkRoutes, source) {
+  if (dk === null)
+    return "no answer";
+  if (HEALTH.has(route))
+    return dk.status >= 200 && dk.status < 300 ? null : `answered ${String(dk.status)}; a health endpoint must answer 2xx`;
+  if (original === undefined)
+    return dk.status >= 200 && dk.status < 400 ? null : `answered ${String(dk.status)}`;
+  if (dk.status !== original.status)
+    return `answered ${String(dk.status)}, the original answers ${String(original.status)} (captured from ${source})`;
+  if (dk.final_path !== original.final_path)
+    return `landed on ${dk.final_path}, the original lands on ${original.final_path} (captured from ${source})`;
+  if (dk.status === 404 && !dkRoutes.has(route))
+    return `answered 404 like the original, but the dk- app has no route ${route}`;
+  if (dk.status >= 500 && !BOTH_5XX_PASSES)
+    return `answered ${String(dk.status)}, and the original answers ${String(original.status)} too (captured from ${source}): a server error is never a pass`;
+  return null;
+}
+function finish2(dir, record, io) {
+  io.writeFile(join6(dir, VERIFY_FILE), `${JSON.stringify(record, null, 2)}
+`);
+  io.print(JSON.stringify({ file: join6(dir, VERIFY_FILE), ...record }));
+  return record.ok ? 0 : 1;
+}
+async function verifyApp(folder, io, args = []) {
+  const dir = folder === "" ? io.cwd : folder;
+  const original = flagValue(args, "--original") ?? originalOf(io.readFile(join6(dir, ".dkod/migration.json"))) ?? dir;
+  const previous = previousVerify(dir, io);
+  const extrasOriginal = discoverBunExtras(original, io);
+  const extrasDir = original === dir ? { websocket: [], cron: [], branchesOnPath: false } : discoverBunExtras(dir, io);
+  const extras = { websocket: [...new Set([...extrasOriginal.websocket, ...extrasDir.websocket])].sort(), cron: [...new Set([...extrasOriginal.cron, ...extrasDir.cron])].sort(), branchesOnPath: extrasOriginal.branchesOnPath || extrasDir.branchesOnPath };
+  const routes = [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...original === dir ? [] : verifyRoutes(discoverRoutes(dir, io)), ...staticRoutes(dir, io), ...staticRoutes(original, io), ...previous.routes])].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
+  const record = { ok: false, routes, websocket: [...new Set([...extras.websocket, ...previous.websocket])].sort(), cron: [...new Set([...extras.cron, ...previous.cron])].sort(), results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
+  if (extras.branchesOnPath && routes.length === 1 && routes[0] === "/") {
+    record.incomplete = true;
+    record.warning = "verify is incomplete: the fetch handler branches on the request path but only / was discovered. Add the missing routes to `routes` in .dkod/verify.json (or confirm the count against the app) and run verify again; it checks every listed route.";
+    record.failures.push({ route: "/", why: record.warning });
+  }
+  let frozen = {};
+  try {
+    frozen = JSON.parse(io.readFile(join6(dir, ".dkod/parity/freeze.json")) ?? "{}");
+  } catch {
+    frozen = {};
+  }
+  const baseline = readBaseline(dir, io, frozen.original_routes_sha256);
+  if (typeof baseline === "string") {
+    record.failures.push({ route: "/", why: baseline });
+    return finish2(dir, record, io);
+  }
+  const live = baseline === null ? parityBase(io) : null;
+  let source = baseline === null ? typeof live === "string" ? live : "" : baseline.captures[baseline.captures.length - 1]?.source_url ?? "";
+  const dkRoutes = new Set([...discoverRoutes(dir, io).map((r) => r.path), ...staticRoutes(dir, io)]);
+  const start = startCommand(dir, io, flagValue(args, "--start"));
+  if (start === null) {
+    record.failures.push({ route: "/", why: NO_START });
+    return finish2(dir, record, io);
+  }
+  if (isSamplePage(io.readFile(join6(dir, "src/web/main.tsx")))) {
+    record.failures.push({ route: "/", why: "src/web/main.tsx is still the template's sample page" });
+  }
+  const app = await startApp(dir, io, start);
+  try {
+    const up = await app.waitUp();
+    if (!up.ok) {
+      record.failures.push({ route: "/", why: up.why });
+      return finish2(dir, record, io);
+    }
+    if (baseline === null && source !== "") {
+      if (sameAddress(source, app.base)) {
+        record.failures.push({ route: "/", why: `PARITY_BASE_URL (${source}) is the dk- app's own address (${app.base}), not the original. Start the original on another port and set PARITY_BASE_URL to it, or unset it for the strict rule.` });
+        return finish2(dir, record, io);
+      }
+      if (await probe(source, "/", io) === null)
+        source = "";
+    }
+    record.mode = baseline !== null ? "baseline" : source !== "" ? "live" : "strict";
+    record.source_url = source === "" ? null : source;
+    io.print(source === "" ? "no original: strict rule" : `compared with the original at ${source}`);
+    io.print("only GET routes are checked");
+    const check = async (paths, compare) => {
+      for (let i = 0;i < paths.length; i += PARALLEL2) {
+        await Promise.all(paths.slice(i, i + PARALLEL2).map(async (p) => {
+          const [a, live] = await Promise.all([probe(app.base, p, io), compare && baseline === null && source !== "" ? probe(source, p, io) : Promise.resolve(null)]);
+          const original = compare ? baseline?.routes[p] ?? live ?? undefined : undefined;
+          record.results.push({ route: p, status: a === null ? null : a.status, final_path: a === null ? null : a.final_path, original: original ?? null });
+          const why = routeVerdict(p, a, original, dkRoutes, source);
+          if (why !== null)
+            record.failures.push({ route: p, why });
+          else if (original !== undefined && original.status >= 400)
+            io.print(`passed on an equal ${String(original.status)}: ${p}`);
+        }));
+      }
+    };
+    await check(routes, true);
+    if (start.stack === "static") {
+      const conf = nginxConf(io.readFile(join6(dir, "nginx.conf")) ?? "");
+      if (routes.includes("/healthz")) {
+        const hz = await getBody(app.base, "/healthz", io);
+        const body = (hz?.text ?? "").trim();
+        if (hz === null || body === "" || body === up.home.html.trim() || /^<!doctype html/i.test(body) || /^<html[\s>]/i.test(body)) {
+          record.failures.push({ route: "/healthz", why: "answered the SPA fallback (index.html), not its own body: the health endpoint is masked by the wildcard" });
+        } else if (conf.healthz !== null && /json/i.test(conf.healthz.type) && !isJson(body)) {
+          record.failures.push({ route: "/healthz", why: `nginx.conf says /healthz is ${conf.healthz.type}, but its body is not JSON: ${JSON.stringify(body.slice(0, 80))}` });
+        }
+      }
+      if (conf.spaFallback) {
+        const nope = `/__dkod_nope_${Date.now().toString(36)}`;
+        const [fb, shell] = [await getBody(app.base, nope, io), await getBody(app.base, "/", io)];
+        record.results.push({ route: nope, status: fb === null ? null : fb.status });
+        if (fb === null || fb.status !== 200 || fb.text.trim() !== (shell?.text ?? "").trim()) {
+          record.failures.push({ route: nope, why: `the SPA fallback did not answer 200 with the app shell (index.html): ${fb === null ? "no answer" : `answered ${String(fb.status)}`}` });
+        }
+      }
+    }
+    const assets = [...new Set([...pagePaths(up.home.html), ...fileUrls(dir, io)])].filter((p) => !routes.includes(p));
+    record.assets = assets.length;
+    await check(assets, false);
+    if (app.exited())
+      record.failures.push({ route: "/", why: `the app stopped while it was checked. ${app.lastLine()}`.trim() });
+    if (io.readFile(join6(dir, "package.json")) === null) {
+      record.browserSkipped = "no package.json in the dk- folder, so no Playwright: the routes were checked over HTTP only";
+      record.ok = record.failures.length === 0;
+      return finish2(dir, record, io);
+    }
+    const browse = pageRoutes(routes);
+    const script = join6(dir, BROWSER_SCRIPT);
+    io.writeFile(script, BROWSER_SOURCE);
+    try {
+      const res = await io.run("bun", [BROWSER_SCRIPT, app.base, JSON.stringify(browse)], {}, dir);
+      const last = res.stdout.trim().split(`
+`).pop() ?? "";
+      let parsed = {};
+      try {
+        parsed = JSON.parse(last);
+      } catch {
+        parsed = {};
+      }
+      if (parsed.missing !== undefined) {
+        record.failures.push({ route: "/", why: `no headless ${parsed.missing} to open the pages. Add it in the dk- folder: ${PLAYWRIGHT_HINT}` });
+      } else if (!Array.isArray(parsed.pages)) {
+        record.failures.push({ route: "/", why: `the browser check did not finish: ${(res.stderr || last).trim().slice(0, 300)}` });
+      } else {
+        record.browserPages = parsed.pages.length;
+        record.failures.push(...browserFailures(parsed.pages));
+      }
+    } finally {
+      io.rm(script, { force: true });
+    }
+  } finally {
+    await app.stop();
+  }
+  record.ok = record.failures.length === 0;
+  return finish2(dir, record, io);
+}
+
+var join7 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var BASELINE_FILE = ".dkod/original-routes.json";
+var MAX_HOPS = 10;
+var TIMEOUT_MS2 = 15000;
+var PARALLEL3 = 8;
+var HEADERS = { accept: "*/*", "user-agent": "dkod-migrate" };
+var RETRY = new Set([429, 502, 503, 504]);
+var pathOf = (u) => u.pathname.replace(/\/+$/, "") || "/";
+async function once(url, io) {
+  const f = io.fetch ?? globalThis.fetch;
+  for (let attempt = 0;attempt < 2; attempt += 1) {
+    try {
+      const res = await f(url, { redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS2), headers: HEADERS });
+      if (!RETRY.has(res.status))
+        return res;
+      await res.arrayBuffer().catch(() => {
+        return;
+      });
+    } catch {}
+  }
+  return null;
+}
+async function probe(base, path, io) {
+  let url = new URL(path, base);
+  const origin = new URL(base).origin;
+  const seen = new Set;
+  for (let hop = 0;hop <= MAX_HOPS; hop += 1) {
+    if (seen.has(url.href))
+      return null;
+    seen.add(url.href);
+    const res = await once(url.href, io);
+    if (res === null)
+      return null;
+    await res.arrayBuffer().catch(() => {
+      return;
+    });
+    const location = res.headers.get("location");
+    if (res.status < 300 || res.status >= 400 || location === null)
+      return { status: res.status, final_path: pathOf(url) };
+    const next = new URL(location, url);
+    if (next.origin !== origin)
+      return { status: res.status, final_path: `${next.host}${pathOf(next)}` };
+    url = next;
+  }
+  return null;
+}
+var routesSha256 = (routes) => createHash3("sha256").update(JSON.stringify(Object.keys(routes).sort().map((k) => [k, routes[k].status, routes[k].final_path]))).digest("hex");
+function originalRoutes(original, io) {
+  return [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...staticRoutes(original, io)])];
+}
+async function captureRoutes(base, original, io) {
+  const paths = originalRoutes(original, io);
+  const routes = {};
+  for (let i = 0;i < paths.length; i += PARALLEL3) {
+    await Promise.all(paths.slice(i, i + PARALLEL3).map(async (p) => {
+      const r = await probe(base, p, io);
+      if (r !== null)
+        routes[p] = r;
+    }));
+  }
+  if (Object.keys(routes).length === 0)
+    return `the original on PARITY_BASE_URL (${base}) answered none of its ${paths.length} routes (or only 429/502/503/504). Start the original there and run it again.`;
+  return routes;
+}
+function parityBase(io) {
+  const base = io.env?.("PARITY_BASE_URL") ?? "";
+  try {
+    if (/^https?:$/.test(new URL(base).protocol))
+      return base.replace(/\/+$/, "");
+  } catch {}
+  return { error: "PARITY_BASE_URL is not set to the running original's URL (http://localhost:<port>). Start the original and set it, as for the suite run." };
+}
+async function writeBaseline(dir, original, io) {
+  const base = parityBase(io);
+  if (typeof base !== "string")
+    return base.error;
+  const routes = await captureRoutes(base, original, io);
+  if (typeof routes === "string")
+    return routes;
+  const capture = { source_url: base, captured_at: new Date().toISOString(), sha256: routesSha256(routes) };
+  io.writeFile(join7(dir, BASELINE_FILE), `${JSON.stringify({ captures: [capture], routes }, null, 2)}
+`);
+  return capture;
+}
+function readBaseline(dir, io, frozenSha) {
+  const text = io.readFile(join7(dir, BASELINE_FILE));
+  if (text === null)
+    return null;
+  const bad = `${BASELINE_FILE}: the baseline was changed after its capture (sha256 differs) or is not valid. Never edit it; unfreeze, then freeze again with the original running on PARITY_BASE_URL.`;
+  try {
+    const b = JSON.parse(text);
+    const last = Array.isArray(b.captures) ? b.captures[b.captures.length - 1] : undefined;
+    if (last === undefined || typeof b.routes !== "object" || b.routes === null || routesSha256(b.routes) !== last.sha256)
+      return bad;
+    if (typeof frozenSha === "string" && !b.captures.some((c) => c.sha256 === frozenSha))
+      return bad;
+    return b;
+  } catch {
+    return bad;
+  }
+}
+var LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"]);
+function sameAddress(a, b) {
+  const key = (s) => {
+    const u = new URL(s);
+    return `${LOOPBACK.has(u.hostname) ? "loopback" : u.hostname}:${u.port || (u.protocol === "https:" ? "443" : "80")}`;
+  };
+  return key(a) === key(b);
+}
+
+var join8 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 var DETACHING = /\b(?:setsid|nohup|disown)\b|\bdetached\s*:\s*true\b|\.unref\s*\(/;
 var isRec4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -3100,7 +3513,7 @@ var same2 = (a, b) => a.trim().replace(/\s+/g, " ").toLowerCase() === b.trim().r
 var ORIGINAL_SKIP = ["node_modules", ".git", ".venv", ".next", "dist", "build", "vendor", ".dkod", "__pycache__", "test-results", "out", ".output", ".svelte-kit", ".nuxt", ".turbo", "coverage", "next-env.d.ts"];
 function originalSha256(original, io) {
   const files = io.walk(original, ORIGINAL_SKIP).filter((f) => !f.endsWith(".tsbuildinfo")).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
-  return io.sha256(files.map((f) => join6(original, f)));
+  return io.sha256(files.map((f) => join8(original, f)));
 }
 var COPY_ADVICE = "Run the original from an unchanged copy; to run a production build, set env, never edit its code.";
 var tryHash = (dir, io) => {
@@ -3110,7 +3523,7 @@ var tryHash = (dir, io) => {
     return null;
   }
 };
-var serveCopyPath = (dir) => join6(dir, ".dkod/serve-copy.json");
+var serveCopyPath = (dir) => join8(dir, ".dkod/serve-copy.json");
 function serveCopyOf(dir, io) {
   try {
     const r = JSON.parse(io.readFile(serveCopyPath(dir)) ?? "null");
@@ -3121,7 +3534,7 @@ function serveCopyOf(dir, io) {
 }
 function serveCopy(folder, copy, io) {
   const dir = folder === "" ? io.cwd : folder;
-  const original = originalOf(io.readFile(join6(dir, ".dkod/migration.json")));
+  const original = originalOf(io.readFile(join8(dir, ".dkod/migration.json")));
   if (original === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
@@ -3151,9 +3564,9 @@ function originalDrift(original, frozen, io) {
   return out;
 }
 function mapFiles(dir, io) {
-  return io.walk(join6(dir, ".dkod/map"), ["node_modules"]).map((rel) => `.dkod/map/${rel}`).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+  return io.walk(join8(dir, ".dkod/map"), ["node_modules"]).map((rel) => `.dkod/map/${rel}`).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
 }
-var mapSha256 = (dir, io) => io.sha256([...mapFiles(dir, io)].map((f) => join6(dir, f)));
+var mapSha256 = (dir, io) => io.sha256([...mapFiles(dir, io)].map((f) => join8(dir, f)));
 function mapDrift(dir, frozen, io) {
   if (typeof frozen.map_sha256 !== "string")
     return [];
@@ -3163,7 +3576,7 @@ function mapDrift(dir, frozen, io) {
   } catch {}
   return now === frozen.map_sha256 ? [] : [".dkod/map: the migration map (app-map.json or the design files) changed after the freeze (sha256 differs). Put the frozen map back; to change it, unfreeze, redo the map and the suite, and freeze again."];
 }
-var freezePath = (dir) => join6(dir, ".dkod/parity/freeze.json");
+var freezePath = (dir) => join8(dir, ".dkod/parity/freeze.json");
 function hasRestart(body) {
   const code = body.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
   const call = /\b(?:fetch|request\.\w+|page\.\w+|api\.\w+|post|put|patch|delete|get)\s*\(/;
@@ -3228,7 +3641,7 @@ function reportTests(text) {
   return out;
 }
 function suiteFiles(dir, io) {
-  const files = io.walk(join6(dir, "tests/parity"), ["node_modules"]).map((rel) => `tests/parity/${rel}`);
+  const files = io.walk(join8(dir, "tests/parity"), ["node_modules"]).map((rel) => `tests/parity/${rel}`);
   return files.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
 }
 function tagsOf(title) {
@@ -3254,7 +3667,7 @@ var PACKAGE_FILES = new Set(["package.json", "package-lock.json", "npm-shrinkwra
 async function freeze(folder, reportFile, io) {
   const dir = folder === "" ? io.cwd : folder;
   const packaged = new Set;
-  for (const f of io.walk(join6(dir, "tests/parity"), [])) {
+  for (const f of io.walk(join8(dir, "tests/parity"), [])) {
     const parts = f.split("/");
     const nm = parts.indexOf("node_modules");
     if (nm >= 0)
@@ -3265,7 +3678,7 @@ async function freeze(folder, reportFile, io) {
   if (packaged.size > 0) {
     return fail2(io, { problems: [...packaged].map((f) => `tests/parity/${f}: a package file or node_modules does not belong in the suite. Keep package.json, the lockfile and node_modules at the dk- folder root, and delete this.`) });
   }
-  const originalDir = originalOf(io.readFile(join6(dir, ".dkod/migration.json")));
+  const originalDir = originalOf(io.readFile(join8(dir, ".dkod/migration.json")));
   if (originalDir === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
@@ -3281,19 +3694,19 @@ async function freeze(folder, reportFile, io) {
     return fail2(io, { problems: ["freeze needs the Playwright JSON report of the run on the original: freeze <folder> <report.json>"] });
   let map;
   try {
-    const parsed = JSON.parse(io.readFile(join6(dir, ".dkod/map/app-map.json")) ?? "");
+    const parsed = JSON.parse(io.readFile(join8(dir, ".dkod/map/app-map.json")) ?? "");
     if (!isRec4(parsed))
       throw new Error("not an object");
     map = parsed;
   } catch {
     return fail2(io, { problems: [".dkod/map/app-map.json: missing or not valid JSON. Do the map step, and run check-map, first."] });
   }
-  const overlays = devOverlayStates(join6(dir, ".dkod/map"), io);
+  const overlays = devOverlayStates(join8(dir, ".dkod/map"), io);
   if (overlays.length > 0) {
     return fail2(io, { problems: overlays.map((s) => `.dkod/map/design/pages/${s}.json: the capture shows a framework dev overlay. Capture the original's production build and start (Next.js: next build, then next start), never a dev server, then run freeze again.`), dev_overlay_pages: overlays });
   }
-  const framed = new Set(frameStates(join6(dir, ".dkod/map"), io));
-  const specs = io.walk(join6(dir, "tests/parity"), []).filter((f) => TEST_FILE.test(f));
+  const framed = new Set(frameStates(join8(dir, ".dkod/map"), io));
+  const specs = io.walk(join8(dir, "tests/parity"), []).filter((f) => TEST_FILE.test(f));
   if (specs.length === 0)
     return fail2(io, { problems: ["tests/parity: no test file found. Write the parity suite there first."] });
   const reportText = io.readFile(reportFile);
@@ -3308,10 +3721,10 @@ async function freeze(folder, reportFile, io) {
   const notRun = [];
   const problems = [];
   let tagged = 0;
-  for (const f of io.walk(join6(dir, "tests/parity"), ["node_modules"])) {
+  for (const f of io.walk(join8(dir, "tests/parity"), ["node_modules"])) {
     if (!/\.[cm]?[jt]sx?$|\.sh$/.test(f))
       continue;
-    const text = io.readFile(join6(dir, `tests/parity/${f}`)) ?? "";
+    const text = io.readFile(join8(dir, `tests/parity/${f}`)) ?? "";
     if (f === "restart.ts" && text === PARITY_RESTART_SOURCE)
       continue;
     const hit = DETACHING.exec(text.replace(/\/\*[\s\S]*?\*\/|(^|[^:])\/\/.*$/gm, "$1"));
@@ -3319,7 +3732,7 @@ async function freeze(folder, reportFile, io) {
       problems.push(`tests/parity/${f}: \`${hit[0]}\` detaches a server from the run, so nothing stops it later. Delete this restart and call restartApp() from tests/parity/restart.ts (\`dkod-migrate.mjs install-restart <folder>\`)`);
   }
   for (const f of specs) {
-    const blocks = testBlocks(io.readFile(join6(dir, `tests/parity/${f}`)) ?? "");
+    const blocks = testBlocks(io.readFile(join8(dir, `tests/parity/${f}`)) ?? "");
     problems.push(...designProblems(blocks, designFramed(framed)));
     for (const { title, body } of blocks) {
       let tags = tagsOf(title);
@@ -3355,7 +3768,7 @@ async function freeze(folder, reportFile, io) {
     } else if (r.kind === "page" && !got("page").includes(path) && !pages.includes(path))
       pages.push(path);
   }
-  const designFiles = new Set(io.walk(join6(dir, ".dkod/map/design"), []));
+  const designFiles = new Set(io.walk(join8(dir, ".dkod/map/design"), []));
   const design = [];
   for (const p of list2(map.pages)) {
     if (typeof p.path !== "string")
@@ -3382,7 +3795,7 @@ async function freeze(folder, reportFile, io) {
   let frozenData = null;
   let snap = null;
   try {
-    snap = JSON.parse(io.readFile(join6(dir, ".dkod/snapshot.json")) ?? "null");
+    snap = JSON.parse(io.readFile(join8(dir, ".dkod/snapshot.json")) ?? "null");
   } catch {}
   const dbs = isRec4(snap) && snap.mode === "snapshot" ? list2(snap.databases) : [];
   const pg = dbs.find((d) => typeof d.url === "string" && /^postgres(ql)?:\/\//i.test(d.url));
@@ -3394,7 +3807,7 @@ async function freeze(folder, reportFile, io) {
     for (const [n, t] of Object.entries(pg.tables))
       if (isRec4(t) && typeof t.rows === "number" && typeof t.md5 === "string")
         before[n] = { rows: t.rows, md5: t.md5 };
-    const mapped = readMapTables(io.readFile(join6(dir, ".dkod/map/app-map.json"))).filter((n) => before[n] !== undefined);
+    const mapped = readMapTables(io.readFile(join8(dir, ".dkod/map/app-map.json"))).filter((n) => before[n] !== undefined);
     const now = await tallyNamed(pg.url, mapped, {}, io.run, dir);
     if (now === null)
       return fail2(io, { problems: [`The scratch database cannot be read to record its data. ${again}`] });
@@ -3413,7 +3826,7 @@ async function freeze(folder, reportFile, io) {
   }
   const flatBases = isRec4(snap) && snap.mode === "snapshot" ? list2(snap.bases).filter((b) => (b.kind === "csv" || b.kind === "json") && typeof b.file === "string" && typeof b.rel === "string" && typeof b.sha256 === "string") : [];
   if (pg === undefined && flatBases.length > 0) {
-    const mapped = readMapTables(io.readFile(join6(dir, ".dkod/map/app-map.json")));
+    const mapped = readMapTables(io.readFile(join8(dir, ".dkod/map/app-map.json")));
     const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/s$/, "");
     const writes = new Set;
     for (const b of flatBases) {
@@ -3427,8 +3840,11 @@ async function freeze(folder, reportFile, io) {
     frozenData = { database: "", tables: {}, suite_writes: [...writes] };
   }
   const files = suiteFiles(dir, io);
-  const sha256 = io.sha256(files.map((f) => join6(dir, f)));
-  const record = { sha256, files, baseline: { tests: run.map((t) => t.title), passed: passed.size }, frozenAt: new Date().toISOString(), platform: process.platform, data: frozenData, map_sha256: mapSha256(dir, io), original_sha256: origHash, original_copy: copyDir };
+  const sha256 = io.sha256(files.map((f) => join8(dir, f)));
+  const capture = await writeBaseline(dir, originalDir, io);
+  if (typeof capture === "string")
+    return fail2(io, { problems: [`original-routes: ${capture}`] });
+  const record = { sha256, files, baseline: { tests: run.map((t) => t.title), passed: passed.size }, frozenAt: new Date().toISOString(), platform: process.platform, data: frozenData, map_sha256: mapSha256(dir, io), original_sha256: origHash, original_copy: copyDir, original_routes_sha256: capture.sha256 };
   io.writeFile(freezePath(dir), `${JSON.stringify(record, null, 2)}
 `);
   io.print(JSON.stringify({ ok: true, sha256, counts: { tests: run.length, tagged, original_passed: passed.size, original_failed: 0 }, missing, original_failures: [] }));
@@ -3436,7 +3852,7 @@ async function freeze(folder, reportFile, io) {
 }
 async function unfreeze(folder, io) {
   const dir = folder === "" ? io.cwd : folder;
-  if (originalOf(io.readFile(join6(dir, ".dkod/migration.json"))) === null) {
+  if (originalOf(io.readFile(join8(dir, ".dkod/migration.json"))) === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
   }
@@ -3463,7 +3879,7 @@ var STARTER_PACK = {
     }
   ]
 };
-var join7 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join9 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var SKIP = ["node_modules", ".git", ".venv", ".next", "dist", "build", "vendor", ".dkod"];
 var SOURCE3 = /\.[cm]?[jt]sx?$/;
 var DATA = /\.(?:sqlite|sqlite3|db|db3)$/i;
@@ -3516,18 +3932,18 @@ function ignoresDir(text, dir) {
 function memoryMissing(dir, io) {
   let start;
   try {
-    start = JSON.parse(io.readFile(join7(dir, "package.json")) ?? "{}").scripts?.start;
+    start = JSON.parse(io.readFile(join9(dir, "package.json")) ?? "{}").scripts?.start;
   } catch {
     return [];
   }
   if ((typeof start !== "string" || start.trim() === "") && !staticApp(dir, io))
     return [];
-  return io.readFile(join7(dir, MEMORY_FILE)) === null ? [`${MEMORY_FILE}: missing. Build the app, then run \`node <migrate> memory <folder>\`: DKOD sizes the app's memory from it.`] : [];
+  return io.readFile(join9(dir, MEMORY_FILE)) === null ? [`${MEMORY_FILE}: missing. Build the app, then run \`node <migrate> memory <folder>\`: DKOD sizes the app's memory from it.`] : [];
 }
 function importMissing(dir, io, dataInDev = false) {
   if (dataInDev)
     return [];
-  const rec = json3(io.readFile(join7(dir, ".dkod/snapshot.json")));
+  const rec = json3(io.readFile(join9(dir, ".dkod/snapshot.json")));
   if (!isRec5(rec))
     return [".dkod/snapshot.json: missing. Run `dkod-migrate.mjs snapshot` first."];
   if (rec.mode !== "snapshot" || rec.imported === true || rec.data_choice === "none")
@@ -3535,14 +3951,14 @@ function importMissing(dir, io, dataInDev = false) {
   const databases = Array.isArray(rec.databases) ? rec.databases : [];
   const bases = Array.isArray(rec.bases) ? rec.bases : [];
   const flatOnly = databases.length === 0 && bases.length > 0 && bases.every((b) => isRec5(b) && (b.kind === "json" || b.kind === "csv"));
-  const tool = ["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs", "alembic.ini"].some((f) => io.readFile(join7(dir, f)) !== null);
+  const tool = ["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs", "alembic.ini"].some((f) => io.readFile(join9(dir, f)) !== null);
   if (flatOnly && !tool)
     return [];
   return ["the original's data is not in Dev yet: run `dkod-db.mjs import --app <key> --from snapshot --dir <folder>` after db:migrate (add `--no-data` when the builder chose to bring no data)."];
 }
 async function checkBuild(folder, reportFile, io, opts = {}) {
   const dir = folder === "" ? io.cwd : folder;
-  const original = originalOf(io.readFile(join7(dir, ".dkod/migration.json")));
+  const original = originalOf(io.readFile(join9(dir, ".dkod/migration.json")));
   if (original === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
@@ -3561,7 +3977,7 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   } else {
     const record = frozen;
     const files = suiteFiles(dir, io);
-    if (files.length === 0 || io.sha256(files.map((f) => join7(dir, f))) !== record.sha256) {
+    if (files.length === 0 || io.sha256(files.map((f) => join9(dir, f))) !== record.sha256) {
       problems.push("tests/parity: the suite changed after the freeze (sha256 differs). Put the frozen files back; never edit them.");
     }
     problems.push(...mapDrift(dir, record, io));
@@ -3589,10 +4005,10 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
     }
   }
   const sources = io.walk(dir, SKIP);
-  const map = json3(io.readFile(join7(dir, ".dkod/map/app-map.json")));
+  const map = json3(io.readFile(join9(dir, ".dkod/map/app-map.json")));
   const tables = isRec5(map) && Array.isArray(map.tables) ? map.tables.filter(isRec5).flatMap((t) => typeof t.name === "string" ? [t.name] : []) : [];
   if (!light && tables.length > 0) {
-    const text = sources.filter((f) => SOURCE3.test(f) && !/^(?:tests|migrations)\//.test(f)).map((f) => io.readFile(join7(dir, f)) ?? "").join(`
+    const text = sources.filter((f) => SOURCE3.test(f) && !/^(?:tests|migrations)\//.test(f)).map((f) => io.readFile(join9(dir, f)) ?? "").join(`
 `);
     for (const name of tables) {
       const esc = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3603,7 +4019,7 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   if (!light && !sources.some((f) => /^migrations\/0001_baseline[^/]*$/.test(f)))
     problems.push("migrations/: no 0001_baseline migration. Generate it from the schema.");
   if (!light && tables.length > 0) {
-    const pkg = json3(io.readFile(join7(dir, "package.json")));
+    const pkg = json3(io.readFile(join9(dir, "package.json")));
     const scripts = isRec5(pkg) && isRec5(pkg.scripts) ? pkg.scripts : {};
     const seedCmd = scripts["db:seed"];
     if (typeof seedCmd !== "string")
@@ -3615,7 +4031,7 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
         ...sources.filter((f) => SEED_FILE.test(f) && !f.startsWith("tests/") && !f.startsWith(".dkod/") && (/^seed/i.test(base2(f)) || /(^|\/)seeders?\/|(^|\/)seeds\//.test(f)))
       ]);
       for (const f of seeds) {
-        const text = io.readFile(join7(dir, f)) ?? "";
+        const text = io.readFile(join9(dir, f)) ?? "";
         const code = stripComments3(/\.py$/i.test(f) ? text.replace(/(^|\s)#.*$/gm, "$1") : text);
         const hit = DESTRUCTIVE_SEED.map((re) => re.exec(code)).find((m) => m !== null);
         if (hit)
@@ -3626,19 +4042,19 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   for (const f of sources)
     if (DATA.test(f))
       problems.push(`${f}: a file database in the dk- folder. The data lives in the Dev data service.`);
-  problems.push(...localStoreProblems(sources, (f) => io.readFile(join7(dir, f)) ?? ""));
-  const assets = json3(io.readFile(join7(dir, ".dkod/map/assets/assets.json")));
+  problems.push(...localStoreProblems(sources, (f) => io.readFile(join9(dir, f)) ?? ""));
+  const assets = json3(io.readFile(join9(dir, ".dkod/map/assets/assets.json")));
   if (!light && Array.isArray(assets)) {
     for (const a of assets.filter(isRec5)) {
       if (typeof a.path !== "string")
         continue;
-      const source = join7(original, a.path);
+      const source = join9(original, a.path);
       if (io.readFile(source) === null) {
         problems.push(`asset ${a.path}: not readable in the original at ${source}.`);
         continue;
       }
       const want = io.sha256([source]);
-      const same = sources.some((f) => base2(f) === base2(a.path) && io.sha256([join7(dir, f)]) === want);
+      const same = sources.some((f) => base2(f) === base2(a.path) && io.sha256([join9(dir, f)]) === want);
       if (!same)
         problems.push(`asset ${a.path}: no byte-identical copy in the dk- folder. Copy the file as it is; never redraw it.`);
     }
@@ -3648,14 +4064,14 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   const blank = (path) => (io.readFile(path) ?? "").trim() === "";
   if (!light) {
     for (const rel of io.walk(original, SKIP))
-      if (CODE.test(rel) && !declared.has(rel) && !blank(join7(original, rel)))
-        originalCode.set(io.sha256([join7(original, rel)]), rel);
+      if (CODE.test(rel) && !declared.has(rel) && !blank(join9(original, rel)))
+        originalCode.set(io.sha256([join9(original, rel)]), rel);
   }
   if (!light && originalCode.size > 0) {
     for (const f of sources) {
-      if (!CODE.test(f) || f.startsWith("tests/parity/") || f.startsWith(".dkod/") || blank(join7(dir, f)))
+      if (!CODE.test(f) || f.startsWith("tests/parity/") || f.startsWith(".dkod/") || blank(join9(dir, f)))
         continue;
-      const orig = originalCode.get(io.sha256([join7(dir, f)]));
+      const orig = originalCode.get(io.sha256([join9(dir, f)]));
       if (orig !== undefined)
         problems.push(`${f}: byte-identical to ${orig}, a code file of the original. The map and the frozen suite are the spec, not the original's code; rebuild it on the stack.`);
     }
@@ -3664,34 +4080,34 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
     const infra = f === "Dockerfile" || f === ".dockerignore" || f === "package.json" || /^\.github\/workflows\//.test(f);
     if (!infra && !(SOURCE3.test(f) && !f.startsWith("tests/")))
       continue;
-    const line = templateTokenLine(io.readFile(join7(dir, f)) ?? "");
+    const line = templateTokenLine(io.readFile(join9(dir, f)) ?? "");
     if (line !== null)
       problems.push(`${f}: still has template text ({{...}} at line ${String(line)}). Render the template with dkod-migrate.mjs render; never copy its source.`);
   }
   {
-    const raw = io.readFile(join7(dir, RENDERED_FILE));
+    const raw = io.readFile(join9(dir, RENDERED_FILE));
     let rec = null;
     try {
       rec = raw === null ? null : JSON.parse(raw);
     } catch {
       rec = null;
     }
-    problems.push(...changedInfra(rec, (p) => io.readFile(join7(dir, p))));
+    problems.push(...changedInfra(rec, (p) => io.readFile(join9(dir, p))));
   }
   const appName = base2((dir === "." ? io.cwd : dir).replace(/[\\/]+$/, ""));
   if (appName.startsWith("dk-") && sources.includes("package.json") && !sources.includes("bun.lock")) {
     problems.push("bun.lock: missing. Run `bun install` in the dk- folder and keep bun.lock; without it the deploy installs without a lock file.");
   }
-  const designDir = join7(dir, ".dkod/map/design/pages");
+  const designDir = join9(dir, ".dkod/map/design/pages");
   const designs = new Map;
   for (const rel of io.walk(designDir, []))
     if (IMAGE.test(rel))
-      designs.set(io.sha256([join7(designDir, rel)]), rel);
+      designs.set(io.sha256([join9(designDir, rel)]), rel);
   if (!light && designs.size > 0) {
     for (const f of sources) {
       if (f.startsWith("tests/parity/") || !IMAGE.test(f))
         continue;
-      const name = designs.get(io.sha256([join7(dir, f)]));
+      const name = designs.get(io.sha256([join9(dir, f)]));
       if (name !== undefined)
         problems.push(`${f}: byte-identical to the design screenshot ${name} of the map. Rebuild the page; never serve the design image.`);
     }
@@ -3703,12 +4119,12 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   }
   const pages = sources.filter((f) => HTML.test(f) && !TEST_PATH.test(f));
   if (pages.length > 0) {
-    const rendered = new Set(io.walk(original, SKIP).filter((f) => HTML.test(f)).map((f) => io.sha256([join7(original, f)])));
+    const rendered = new Set(io.walk(original, SKIP).filter((f) => HTML.test(f)).map((f) => io.sha256([join9(original, f)])));
     for (const f of pages) {
-      const marker = NEXT_MARKERS.find((m) => (io.readFile(join7(dir, f)) ?? "").includes(m));
+      const marker = NEXT_MARKERS.find((m) => (io.readFile(join9(dir, f)) ?? "").includes(m));
       if (marker !== undefined)
         problems.push(`${f}: served HTML with the original's ${marker}. Never serve the original's rendered pages; rebuild every page on the stack.`);
-      else if (!light && rendered.has(io.sha256([join7(dir, f)])))
+      else if (!light && rendered.has(io.sha256([join9(dir, f)])))
         problems.push(`${f}: a copy of a page the original rendered. Never serve the original's HTML; rebuild every page on the stack.`);
     }
   }
@@ -3720,17 +4136,17 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
     problems.push(...importMissing(dir, io, opts.dataInDev === true));
     problems.push(...memoryMissing(dir, io));
   }
-  if (io.readFile(join7(dir, ".env.local")) !== null && !ignoresEnvLocal(io.readFile(join7(dir, ".gitignore")) ?? "")) {
+  if (io.readFile(join9(dir, ".env.local")) !== null && !ignoresEnvLocal(io.readFile(join9(dir, ".gitignore")) ?? "")) {
     problems.push(".env.local: not covered by .gitignore. Add it before anything is committed.");
   }
-  const gitignore = io.readFile(join7(dir, ".gitignore")) ?? "";
+  const gitignore = io.readFile(join9(dir, ".gitignore")) ?? "";
   for (const out of ["test-results", "playwright-report"]) {
     if (sources.some((f) => f.startsWith(`${out}/`)) && !ignoresDir(gitignore, out)) {
       problems.push(`${out}/: Playwright output is in the dk- folder and .gitignore does not ignore it. Add ${out}/ to .gitignore and delete the folder (git rm -r --cached if it is tracked).`);
     }
   }
   const warnings = [];
-  const policy = await checkFolder(STARTER_PACK, dir, { list: async (d) => [...io.walk(d, SKIP), ...io.readFile(join7(d, RENDERED_FILE)) === null ? [] : [RENDERED_FILE]], read: async (p) => io.readFile(p) ?? "", fetch: io.fetch });
+  const policy = await checkFolder(STARTER_PACK, dir, { list: async (d) => [...io.walk(d, SKIP), ...io.readFile(join9(d, RENDERED_FILE)) === null ? [] : [RENDERED_FILE]], read: async (p) => io.readFile(p) ?? "", fetch: io.fetch });
   if (policy.ok) {
     for (const f of policy.findings) {
       const text = `${f.path ?? "(folder)"}${f.line === null ? "" : `:${String(f.line)}`}: ${f.rule}: ${f.message}`;
@@ -3746,7 +4162,7 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
   return ok ? 0 : 1;
 }
 
-var join8 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join10 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var isRec6 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var json4 = (text) => {
   try {
@@ -3759,7 +4175,7 @@ var READY = "Ready to deploy";
 var NOT_YET = "Not yet";
 async function sideBySide(folder, originalReport, dkReport, io, args = []) {
   const dir = folder === "" ? io.cwd : folder;
-  if (originalOf(io.readFile(join8(dir, ".dkod/migration.json"))) === null) {
+  if (originalOf(io.readFile(join10(dir, ".dkod/migration.json"))) === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
   }
@@ -3775,7 +4191,7 @@ async function sideBySide(folder, originalReport, dkReport, io, args = []) {
   } else {
     const record = frozen;
     const files = suiteFiles(dir, io);
-    if (files.length === 0 || io.sha256(files.map((f) => join8(dir, f))) !== record.sha256) {
+    if (files.length === 0 || io.sha256(files.map((f) => join10(dir, f))) !== record.sha256) {
       problems.push("tests/parity: the suite changed after the freeze (sha256 differs). Put the frozen files back; never edit them.");
     }
     problems.push(...mapDrift(dir, record, io));
@@ -3815,7 +4231,7 @@ async function sideBySide(folder, originalReport, dkReport, io, args = []) {
       }
     }
     const baseline = new Set(record.baseline.tests);
-    const dataTests = files.filter((f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)).flatMap((f) => testBlocks(io.readFile(join8(dir, f)) ?? "")).filter((t) => baseline.has(t.title) && tagsOf(t.title).some((tag) => tag.kind === "data"));
+    const dataTests = files.filter((f) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f)).flatMap((f) => testBlocks(io.readFile(join10(dir, f)) ?? "")).filter((t) => baseline.has(t.title) && tagsOf(t.title).some((tag) => tag.kind === "data"));
     const verdict = (run, label) => {
       if (dataTests.length === 0)
         return "n/a";
@@ -3833,9 +4249,9 @@ async function sideBySide(folder, originalReport, dkReport, io, args = []) {
     };
     restart = { original: verdict(onOriginal, "original app"), dk: verdict(onDk, "dk- app") };
   }
-  const map = json4(io.readFile(join8(dir, ".dkod/map/app-map.json")));
+  const map = json4(io.readFile(join10(dir, ".dkod/map/app-map.json")));
   const count = (key) => isRec6(map) && Array.isArray(map[key]) ? map[key].length : 0;
-  const snapshot = json4(io.readFile(join8(dir, ".dkod/snapshot.json")));
+  const snapshot = json4(io.readFile(join10(dir, ".dkod/snapshot.json")));
   const dataImported = isRec6(snapshot) && snapshot.mode === "snapshot" && snapshot.imported === true;
   problems.push(...await devDrift(dir, io));
   problems.push(...await referenceDrift(dir, io));
@@ -4086,7 +4502,7 @@ var parent = (p) => {
   const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
   return i <= 0 ? "/" : s.slice(0, i);
 };
-var join9 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join11 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var ARCHIVE_SUFFIX = "-archive";
 function switchRefusal(dk, original, io) {
   const name = base3(original);
@@ -4096,11 +4512,11 @@ function switchRefusal(dk, original, io) {
   }
   if (parent(dk) !== parent(original))
     return `${dk} and ${original} are not in the same folder, so nothing was renamed.`;
-  if (io.readFile(join9(dk, ".dkod/migration.json")) !== null) {
+  if (io.readFile(join11(dk, ".dkod/migration.json")) !== null) {
     return `The migration is still open in ${dk} (.dkod/migration.json is there). Report the step shipped and run dkod-migrate.mjs clean ${dk} first.`;
   }
-  if (io.realpath(join9(parent(original), `${name}${ARCHIVE_SUFFIX}`)) !== null) {
-    return `${join9(parent(original), `${name}${ARCHIVE_SUFFIX}`)} is already there, so nothing was renamed. Ask the builder what to do with it; never delete it.`;
+  if (io.realpath(join11(parent(original), `${name}${ARCHIVE_SUFFIX}`)) !== null) {
+    return `${join11(parent(original), `${name}${ARCHIVE_SUFFIX}`)} is already there, so nothing was renamed. Ask the builder what to do with it; never delete it.`;
   }
   return null;
 }
@@ -4115,7 +4531,7 @@ function switchFolders(dkFolder, originalFolder, io) {
   }
   const dk = io.realpath(dkFolder);
   const original = io.realpath(originalFolder);
-  const archive = join9(parent(originalFolder), `${base3(originalFolder)}${ARCHIVE_SUFFIX}`);
+  const archive = join11(parent(originalFolder), `${base3(originalFolder)}${ARCHIVE_SUFFIX}`);
   if (dk === null && original !== null && io.realpath(archive) !== null) {
     io.print(JSON.stringify({ ok: true, mode: "switch", already: true, folder: original, archive: io.realpath(archive) }));
     return 0;
@@ -4138,7 +4554,7 @@ function switchFolders(dkFolder, originalFolder, io) {
     io.print(JSON.stringify({ ok: false, mode: "switch", cd_first: parent(dk), message: `This shell stands in ${dk}, which the switch renames. Run \`cd ${parent(dk)}\` as a command on its own, then run the switch again. Nothing was renamed.` }));
     return 3;
   }
-  const archived = join9(parent(original), `${base3(original)}${ARCHIVE_SUFFIX}`);
+  const archived = join11(parent(original), `${base3(original)}${ARCHIVE_SUFFIX}`);
   io.rename(original, archived);
   try {
     io.rename(dk, original);
@@ -4150,7 +4566,7 @@ function switchFolders(dkFolder, originalFolder, io) {
   return 0;
 }
 
-import { join as join10, resolve as resolve2, relative, sep, isAbsolute } from "node:path";
+import { join as join12, resolve as resolve2, relative, sep, isAbsolute } from "node:path";
 var ENV_FILES = [".env", ".env.local", ".env.development", ".env.development.local", ".env.production", ".env.production.local"];
 var ENV_KEY = /(^|_)(DIR|PATH|ROOT|FOLDER|DIRECTORY)$/;
 var PATHLIKE = /^(\/|~\/|\.\.?\/)/;
@@ -4161,7 +4577,7 @@ function envPaths(original, io) {
   const out = [];
   const seen = new Set;
   for (const name of ENV_FILES) {
-    const text = io.readFile(join10(original, name));
+    const text = io.readFile(join12(original, name));
     if (text === null)
       continue;
     for (const line of text.split(`
@@ -4188,15 +4604,15 @@ var DB_FILE = /(\.(db|db3|sqlite3?)|-(shm|wal|journal))$/i;
 var SQLITE_HEADER = "SQLite format 3\x00";
 var DB_NOTE = "Database files are never put in the files bucket: the app's data moves through the Postgres import (steps 2 and 4).";
 var isDbFile = (full, io) => DB_FILE.test(full) || io.head?.(full, SQLITE_HEADER.length) === SQLITE_HEADER;
-var appFiles = (dir, io) => io.walk(dir, SKIP2).filter((p) => !JUNK_FILE.test(p) && !isDbFile(join10(dir, p), io));
+var appFiles = (dir, io) => io.walk(dir, SKIP2).filter((p) => !JUNK_FILE.test(p) && !isDbFile(join12(dir, p), io));
 function stats(dir, io) {
   const all = io.walk(dir, SKIP2).filter((p) => !JUNK_FILE.test(p));
-  const excluded = all.filter((p) => isDbFile(join10(dir, p), io)).sort();
+  const excluded = all.filter((p) => isDbFile(join12(dir, p), io)).sort();
   const paths = all.filter((p) => !excluded.includes(p));
   const counts = new Map;
   let bytes = 0;
   for (const p of paths) {
-    bytes += io.size?.(join10(dir, p)) ?? 0;
+    bytes += io.size?.(join12(dir, p)) ?? 0;
     const dot = p.lastIndexOf(".");
     const ext = dot > p.lastIndexOf("/") ? p.slice(dot + 1).toLowerCase() : "(none)";
     counts.set(ext, (counts.get(ext) ?? 0) + 1);
@@ -4209,7 +4625,7 @@ function urlPrefixes(original, io) {
   for (const p of io.walk(original, SKIP2)) {
     if (!CODE2.test(p) || /(^|\/)(tests?|__tests__)\//.test(p) || /\.(test|spec)\.[a-z]+$/.test(p))
       continue;
-    const text = io.readFile(join10(original, p));
+    const text = io.readFile(join12(original, p));
     if (text === null)
       continue;
     for (const m of text.matchAll(/["'`]\/([A-Za-z0-9_-]+)\/(?:\*|["'`]|\$\{|:)/g))
@@ -4223,7 +4639,7 @@ function movedFolder(named, root, io) {
   for (let i = 0;i <= parts.length - 2; i++) {
     const tail = parts.slice(i).join("/");
     for (const base of bases) {
-      const real = io.realpath(join10(base, tail));
+      const real = io.realpath(join12(base, tail));
       if (real !== null && io.walk(real, SKIP2).length > 0)
         return real;
     }
@@ -4241,7 +4657,7 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
   for (const [key, value] of Object.entries(given))
     named.push({ key, value });
   for (const { key, value } of named) {
-    const raw = value.startsWith("~/") && home !== "" ? join10(home, value.slice(2)) : value;
+    const raw = value.startsWith("~/") && home !== "" ? join12(home, value.slice(2)) : value;
     const target = isAbsolute(raw) ? raw : resolve2(root, raw);
     let real = io.realpath(target);
     let movedFrom = null;
@@ -4262,7 +4678,7 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
       continue;
     found.push({ env: key, reason: "env", source: real, movedFrom });
   }
-  if (io.readFile(join10(root, ".git/HEAD")) !== null || io.realpath(join10(root, ".git")) !== null) {
+  if (io.readFile(join12(root, ".git/HEAD")) !== null || io.realpath(join12(root, ".git")) !== null) {
     const res = await io.run("git", ["-C", root, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"], {}, root);
     if (res.status === 0) {
       for (const line of res.stdout.split(`
@@ -4270,7 +4686,7 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
         const rel = line.trim().replace(/\/+$/, "");
         if (rel === "" || !line.trim().endsWith("/") || NOT_FILES.test(rel) || rel.split("/").some((part) => part.startsWith(".")))
           continue;
-        const real = io.realpath(join10(root, rel));
+        const real = io.realpath(join12(root, rel));
         if (real === null || found.some((g) => within(real, g.source)))
           continue;
         if (io.walk(real, SKIP2).length === 0)
@@ -4297,7 +4713,7 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
     }
     const st = stats(f.source, io);
     for (const p of st.excluded) {
-      const full = join10(f.source, p);
+      const full = join12(f.source, p);
       const path = within(full, root) ? toPosix(relative(root, full)) : full;
       if (!excluded?.some((e) => e.path === path))
         excluded?.push({ path, bytes: io.size?.(full) ?? 0 });
@@ -4309,11 +4725,11 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
     groups.push({ env: f.env, reason: f.reason, source: f.source, moved_from: f.movedFrom ?? null, key_prefix: key, url_prefix: url === null ? null : `/${url}/`, inside: outer ? outer.env ?? outer.key_prefix : null, ...st });
   }
   for (const p of io.walk(root, SKIP2)) {
-    if (JUNK_FILE.test(p) || !isDbFile(join10(root, p), io))
+    if (JUNK_FILE.test(p) || !isDbFile(join12(root, p), io))
       continue;
     const path = toPosix(p);
     if (!excluded?.some((e) => e.path === path))
-      excluded?.push({ path, bytes: io.size?.(join10(root, p)) ?? 0 });
+      excluded?.push({ path, bytes: io.size?.(join12(root, p)) ?? 0 });
   }
   excluded?.sort((a, b) => a.path.localeCompare(b.path));
   return groups;
@@ -4383,7 +4799,7 @@ async function dbNames(url, groups, original, io, cwd) {
     const s = n.split("/").filter(Boolean);
     return s.map((_, i) => s.slice(i).join("/"));
   };
-  const own = (t) => io.realpath(join10(original, t)) !== null || io.realpath(join10(original, "public", t)) !== null;
+  const own = (t) => io.realpath(join12(original, t)) !== null || io.realpath(join12(original, "public", t)) !== null;
   let links = 0;
   const missing = [];
   for (const n of names) {
@@ -4403,7 +4819,7 @@ async function switchedOriginal(dir, io) {
   const archive = io.realpath(`${resolve2(here, "..")}${sep}${baseName2(here)}-archive`);
   if (archive === null)
     return null;
-  if (io.readFile(join10(archive, "package.json")) !== null)
+  if (io.readFile(join12(archive, "package.json")) !== null)
     return archive;
   const res = await io.run("find", [archive, "-mindepth", "2", "-maxdepth", "2", "-name", "package.json", "-type", "f"], {}, archive);
   if (res.status !== 0)
@@ -4414,7 +4830,7 @@ async function switchedOriginal(dir, io) {
 }
 async function filesCommand(folder, io, args = []) {
   const dir = folder === "" ? io.cwd : folder;
-  const record = io.readFile(join10(dir, ".dkod/migration.json"));
+  const record = io.readFile(join12(dir, ".dkod/migration.json"));
   let original = null;
   try {
     const parsed = JSON.parse(record ?? "null");
@@ -4460,7 +4876,7 @@ async function filesCommand(folder, io, args = []) {
     report.database_note = DB_NOTE;
   const served = groups.filter((g) => g.url_prefix !== null);
   const named = groups.filter((g) => g.url_prefix === null && g.inside === null);
-  const dbUrl = (io.readFile(join10(dir, ".env.local")) ?? "").split(`
+  const dbUrl = (io.readFile(join12(dir, ".env.local")) ?? "").split(`
 `).map((l) => /^\s*(?:export\s+)?DATABASE_URL\s*=\s*["']?([^"'\s]+)/.exec(l)?.[1]).find(Boolean);
   if (groups.length === 0)
     report.db_refs.note = "no file group, so the data's links were not read";
@@ -4508,7 +4924,7 @@ async function filesCommand(folder, io, args = []) {
   }
   if (notFound.length > 0)
     report.ok = false;
-  io.writeFile(join10(dir, ".dkod/files.json"), `${JSON.stringify(report, null, 2)}
+  io.writeFile(join12(dir, ".dkod/files.json"), `${JSON.stringify(report, null, 2)}
 `);
   if (excluded.length > 0)
     io.print(`${DB_NOTE} Left out: ${excluded.map((e) => e.path).join(", ")}.`);
@@ -4516,259 +4932,7 @@ async function filesCommand(folder, io, args = []) {
   return report.ok ? 0 : 1;
 }
 
-var isJson = (text) => {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-};
-var join11 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
-var VERIFY_FILE = ".dkod/verify.json";
-var MAX_ROUTES = 60;
-var MAX_BROWSER_PAGES = 15;
-var PARALLEL2 = 8;
-var BROWSER_SCRIPT = ".dkod-verify-browser.mjs";
-var PLAYWRIGHT_HINT = "bun add -d @playwright/test && bunx playwright install chromium";
-var SAMPLE_SOURCE = /useState\(\s*["']asking the API["']\s*\)/;
-var SAMPLE_TEXT = /^(?:asking the API|no answer: .*)$/m;
-function previousVerify(dir, io) {
-  const out = { routes: [], websocket: [], cron: [] };
-  let parsed = {};
-  try {
-    parsed = JSON.parse(io.readFile(join11(dir, VERIFY_FILE)) ?? "{}");
-  } catch {
-    parsed = {};
-  }
-  if (Array.isArray(parsed.routes))
-    out.routes = parsed.routes.filter((r) => typeof r === "string" && r.startsWith("/"));
-  if (Array.isArray(parsed.websocket))
-    out.websocket = parsed.websocket.filter((r) => typeof r === "string");
-  if (Array.isArray(parsed.cron))
-    out.cron = parsed.cron.filter((r) => typeof r === "string");
-  return out;
-}
-function verifyRoutes(found) {
-  const out = new Set(["/"]);
-  for (const r of found) {
-    if (r.relative)
-      continue;
-    if (r.method !== "GET" && r.method !== "ANY")
-      continue;
-    if (/[:*[\]{}<>$]/.test(r.path))
-      continue;
-    out.add(r.path);
-  }
-  return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
-}
-var ROUTE_SKIP = [".git", "node_modules", "dist", "build", "out", "public", ".dkod"];
-function staticRoutes(dir, io) {
-  if (!staticApp(dir, io))
-    return [];
-  const out = new Set(["/"]);
-  const add = (p) => {
-    if (p.startsWith("/") && !p.startsWith("//") && !/[\s{}<>]/.test(p))
-      out.add(p);
-  };
-  const nginx = io.readFile(join11(dir, "nginx.conf")) ?? "";
-  for (const m of nginx.matchAll(/location\s+(?:=\s*)?(?:\^~\s*)?(\/[^\s{]*)/g))
-    add(m[1]);
-  const output = staticOutputDir(dir, io);
-  if (output !== null) {
-    for (const f of io.walk(join11(dir, output), [])) {
-      if (f === "index.html")
-        continue;
-      if (f.endsWith("/index.html"))
-        add(`/${f.slice(0, -"index.html".length).replace(/\/$/, "")}`);
-      else if (f.endsWith(".html"))
-        add(`/${f.slice(0, -5)}`);
-      else if (f === "robots.txt" || f === "sitemap.xml" || f === "sitemap.txt")
-        add(`/${f}`);
-    }
-    const sitemap = io.readFile(join11(dir, `${output}/sitemap.xml`));
-    if (sitemap !== null) {
-      for (const m of sitemap.matchAll(/<loc>\s*([^<\s]+)\s*<\/loc>/g)) {
-        try {
-          add(new URL(m[1], "http://x").pathname);
-        } catch {}
-      }
-    }
-  }
-  for (const f of io.walk(dir, ROUTE_SKIP)) {
-    if (!/\.(?:tsx?|jsx?|vue|svelte|astro|html)$/.test(f))
-      continue;
-    const text = io.readFile(join11(dir, f)) ?? "";
-    for (const m of text.matchAll(/\bpath\s*[:=]\s*["'](\/[^"'\s]*)["']/g))
-      add(m[1]);
-  }
-  return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
-}
-function pageRoutes(routes) {
-  return routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:\/|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r)).slice(0, MAX_BROWSER_PAGES);
-}
-function isSamplePage(source, renderedText) {
-  if (source !== null && SAMPLE_SOURCE.test(source))
-    return true;
-  return renderedText !== undefined && SAMPLE_TEXT.test(renderedText.trim());
-}
-function browserFailures(pages) {
-  const out = [];
-  for (const p of pages) {
-    if (p.status === null || p.status >= 400)
-      out.push({ route: p.route, why: `the browser got ${p.status === null ? "no answer" : String(p.status)}` });
-    for (const e of p.errors.slice(0, 3))
-      out.push({ route: p.route, why: `console error: ${e.slice(0, 200)}` });
-    for (const c of p.calls.slice(0, 5))
-      out.push({ route: p.route, why: `the page called ${c.url} and got ${String(c.status)}` });
-    if (p.status !== null && p.status < 400 && p.text.trim() === "")
-      out.push({ route: p.route, why: "the page is blank" });
-    if (isSamplePage(null, p.text))
-      out.push({ route: p.route, why: "the page is still the template's sample page" });
-  }
-  return out;
-}
-var BROWSER_SOURCE = `const [base, routesJson] = process.argv.slice(2);
-let pw = null;
-for (const name of ["playwright", "@playwright/test"]) {
-  try { pw = await import(name); break; } catch {}
-}
-if (pw === null || pw.chromium === undefined) { console.log(JSON.stringify({ missing: "playwright" })); process.exit(0); }
-let browser;
-try { browser = await pw.chromium.launch(); } catch (e) { console.log(JSON.stringify({ missing: "chromium", why: String(e && e.message || e).slice(0, 300) })); process.exit(0); }
-const origin = new URL(base).origin;
-const pages = [];
-for (const route of JSON.parse(routesJson)) {
-  const page = await browser.newPage();
-  const errors = [];
-  const calls = [];
-  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-  page.on("pageerror", (e) => errors.push(String(e && e.message || e)));
-  page.on("response", (r) => {
-    const t = r.request().resourceType();
-    if ((t === "fetch" || t === "xhr") && r.status() >= 400 && new URL(r.url()).origin === origin) calls.push({ url: new URL(r.url()).pathname, status: r.status() });
-  });
-  let status = null;
-  try {
-    const res = await page.goto(base + route, { waitUntil: "networkidle", timeout: 30000 });
-    status = res ? res.status() : null;
-  } catch (e) { errors.push("load: " + String(e && e.message || e)); }
-  let text = "";
-  try { text = (await page.evaluate(() => document.body ? document.body.innerText : "")).slice(0, 2000); } catch {}
-  pages.push({ route, status, errors, calls, text });
-  await page.close();
-}
-await browser.close();
-console.log(JSON.stringify({ pages }));
-`;
-function finish2(dir, record, io) {
-  io.writeFile(join11(dir, VERIFY_FILE), `${JSON.stringify(record, null, 2)}
-`);
-  io.print(JSON.stringify({ file: join11(dir, VERIFY_FILE), ...record }));
-  return record.ok ? 0 : 1;
-}
-async function verifyApp(folder, io, args = []) {
-  const dir = folder === "" ? io.cwd : folder;
-  const original = flagValue(args, "--original") ?? originalOf(io.readFile(join11(dir, ".dkod/migration.json"))) ?? dir;
-  const previous = previousVerify(dir, io);
-  const extrasOriginal = discoverBunExtras(original, io);
-  const extrasDir = original === dir ? { websocket: [], cron: [], branchesOnPath: false } : discoverBunExtras(dir, io);
-  const extras = { websocket: [...new Set([...extrasOriginal.websocket, ...extrasDir.websocket])].sort(), cron: [...new Set([...extrasOriginal.cron, ...extrasDir.cron])].sort(), branchesOnPath: extrasOriginal.branchesOnPath || extrasDir.branchesOnPath };
-  const routes = [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...original === dir ? [] : verifyRoutes(discoverRoutes(dir, io)), ...staticRoutes(dir, io), ...staticRoutes(original, io), ...previous.routes])].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
-  const record = { ok: false, routes, websocket: [...new Set([...extras.websocket, ...previous.websocket])].sort(), cron: [...new Set([...extras.cron, ...previous.cron])].sort(), results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
-  if (extras.branchesOnPath && routes.length === 1 && routes[0] === "/") {
-    record.incomplete = true;
-    record.warning = "verify is incomplete: the fetch handler branches on the request path but only / was discovered. Add the missing routes to `routes` in .dkod/verify.json (or confirm the count against the app) and run verify again; it checks every listed route.";
-    record.failures.push({ route: "/", why: record.warning });
-  }
-  const start = startCommand(dir, io, flagValue(args, "--start"));
-  if (start === null) {
-    record.failures.push({ route: "/", why: NO_START });
-    return finish2(dir, record, io);
-  }
-  if (isSamplePage(io.readFile(join11(dir, "src/web/main.tsx")))) {
-    record.failures.push({ route: "/", why: "src/web/main.tsx is still the template's sample page" });
-  }
-  const app = await startApp(dir, io, start);
-  try {
-    const up = await app.waitUp();
-    if (!up.ok) {
-      record.failures.push({ route: "/", why: up.why });
-      return finish2(dir, record, io);
-    }
-    const check = async (paths) => {
-      for (let i = 0;i < paths.length; i += PARALLEL2) {
-        await Promise.all(paths.slice(i, i + PARALLEL2).map(async (p) => {
-          const a = await get(app.base, p, io);
-          record.results.push({ route: p, status: a === null ? null : a.status });
-          if (!answered(a))
-            record.failures.push({ route: p, why: a === null ? "no answer" : `answered ${String(a.status)}` });
-        }));
-      }
-    };
-    await check(routes);
-    if (start.stack === "static") {
-      const conf = nginxConf(io.readFile(join11(dir, "nginx.conf")) ?? "");
-      if (routes.includes("/healthz")) {
-        const hz = await getBody(app.base, "/healthz", io);
-        const body = (hz?.text ?? "").trim();
-        if (hz === null || body === "" || body === up.home.html.trim() || /^<!doctype html/i.test(body) || /^<html[\s>]/i.test(body)) {
-          record.failures.push({ route: "/healthz", why: "answered the SPA fallback (index.html), not its own body: the health endpoint is masked by the wildcard" });
-        } else if (conf.healthz !== null && /json/i.test(conf.healthz.type) && !isJson(body)) {
-          record.failures.push({ route: "/healthz", why: `nginx.conf says /healthz is ${conf.healthz.type}, but its body is not JSON: ${JSON.stringify(body.slice(0, 80))}` });
-        }
-      }
-      if (conf.spaFallback) {
-        const nope = `/__dkod_nope_${Date.now().toString(36)}`;
-        const [fb, shell] = [await getBody(app.base, nope, io), await getBody(app.base, "/", io)];
-        record.results.push({ route: nope, status: fb === null ? null : fb.status });
-        if (fb === null || fb.status !== 200 || fb.text.trim() !== (shell?.text ?? "").trim()) {
-          record.failures.push({ route: nope, why: `the SPA fallback did not answer 200 with the app shell (index.html): ${fb === null ? "no answer" : `answered ${String(fb.status)}`}` });
-        }
-      }
-    }
-    const assets = [...new Set([...pagePaths(up.home.html), ...fileUrls(dir, io)])].filter((p) => !routes.includes(p));
-    record.assets = assets.length;
-    await check(assets);
-    if (app.exited())
-      record.failures.push({ route: "/", why: `the app stopped while it was checked. ${app.lastLine()}`.trim() });
-    if (io.readFile(join11(dir, "package.json")) === null) {
-      record.browserSkipped = "no package.json in the dk- folder, so no Playwright: the routes were checked over HTTP only";
-      record.ok = record.failures.length === 0;
-      return finish2(dir, record, io);
-    }
-    const browse = pageRoutes(routes);
-    const script = join11(dir, BROWSER_SCRIPT);
-    io.writeFile(script, BROWSER_SOURCE);
-    try {
-      const res = await io.run("bun", [BROWSER_SCRIPT, app.base, JSON.stringify(browse)], {}, dir);
-      const last = res.stdout.trim().split(`
-`).pop() ?? "";
-      let parsed = {};
-      try {
-        parsed = JSON.parse(last);
-      } catch {
-        parsed = {};
-      }
-      if (parsed.missing !== undefined) {
-        record.failures.push({ route: "/", why: `no headless ${parsed.missing} to open the pages. Add it in the dk- folder: ${PLAYWRIGHT_HINT}` });
-      } else if (!Array.isArray(parsed.pages)) {
-        record.failures.push({ route: "/", why: `the browser check did not finish: ${(res.stderr || last).trim().slice(0, 300)}` });
-      } else {
-        record.browserPages = parsed.pages.length;
-        record.failures.push(...browserFailures(parsed.pages));
-      }
-    } finally {
-      io.rm(script, { force: true });
-    }
-  } finally {
-    await app.stop();
-  }
-  record.ok = record.failures.length === 0;
-  return finish2(dir, record, io);
-}
-
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 var MIGRATION_STACK_DEFAULTS = {
   folderPrefix: "dk-",
   denyDependencies: ["express", "sqlite3", "better-sqlite3", "mongoose", "mysql2", "prisma", "npm"],
@@ -4905,7 +5069,7 @@ var PREFLIGHT_RULE_IDS = [
   "files-database"
 ];
 
-var join12 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join13 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var PREFLIGHT_FILE = ".dkod/preflight.json";
 var PREFLIGHT_FIX = {
   "bind-loopback": "Listen on 0.0.0.0 (or on HOST, which the Dockerfile sets to 0.0.0.0). A server on 127.0.0.1 or localhost never answers the pod's probes.",
@@ -5230,7 +5394,7 @@ function appKeyRule(f, io) {
   }
   if (typeof record.original === "string" && record.original !== "") {
     const original = baseName3(record.original);
-    const archive = join12(parentOf(record.original), `${original}-archive`);
+    const archive = join13(parentOf(record.original), `${original}-archive`);
     if (io.realpath(archive) !== null) {
       out.push(finding("two-app-keys", null, null, `${archive} is there while this migration is still open: an earlier switch left a second copy of ${original}.`, "warn"));
     }
@@ -5245,13 +5409,13 @@ function filesDatabaseRule(f, io) {
     return [];
   }
   const original = typeof plan.original === "string" ? io.realpath(plan.original) ?? plan.original : "";
-  const left = new Set((Array.isArray(plan.excluded?.database) ? plan.excluded.database : []).map((e) => typeof e?.path !== "string" ? "" : e.path.startsWith("/") ? e.path : join12(original, e.path)));
+  const left = new Set((Array.isArray(plan.excluded?.database) ? plan.excluded.database : []).map((e) => typeof e?.path !== "string" ? "" : e.path.startsWith("/") ? e.path : join13(original, e.path)));
   const out = [];
   for (const u of Array.isArray(plan.upload) ? plan.upload : []) {
     if (typeof u?.from !== "string")
       continue;
     for (const rel of io.walk(u.from, []).filter((p) => !JUNK_FILE.test(p))) {
-      const full = join12(u.from, rel);
+      const full = join13(u.from, rel);
       if (!left.has(full) && isDbFile(full, io))
         out.push(finding("files-database", ".dkod/files.json", null, `${full} is a database file in the upload of ${typeof u.prefix === "string" ? u.prefix : u.from}.`));
     }
@@ -5263,8 +5427,8 @@ function finding(rule, file, line, why, level = "block") {
 }
 function preflightFindings(dir, io, overrides = {}) {
   const all = io.walk(dir, SKIP3).slice(0, MAX_FILES2);
-  const readable = (rel) => (io.size?.(join12(dir, rel)) ?? 0) <= MAX_BYTES;
-  const f = { dir, files: all, read: (rel) => readable(rel) ? io.readFile(join12(dir, rel)) : null };
+  const readable = (rel) => (io.size?.(join13(dir, rel)) ?? 0) <= MAX_BYTES;
+  const f = { dir, files: all, read: (rel) => readable(rel) ? io.readFile(join13(dir, rel)) : null };
   const sources = all.filter((p) => SOURCE4.test(p) && !/(?:^|\/)(?:test|tests|__tests__|e2e)\//.test(p) && !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(p) && !/\.d\.ts$/.test(p));
   const texts = (paths) => paths.map((rel) => ({ rel, text: f.read(rel) })).filter((x) => x.text !== null);
   const findings = [];
@@ -5291,7 +5455,7 @@ function preflightFindings(dir, io, overrides = {}) {
   for (const rel of all.filter((p) => /(?:^|\/)(?:Dockerfile|Containerfile)(?:\.[\w-]+)?$/.test(p) && !/\.dev$/i.test(p))) {
     const text = f.read(rel);
     if (text !== null)
-      findings.push(...dockerfileFindings(rel, text, rel === "Dockerfile" && isUnchangedTemplateFile(rel, createHash3("sha256").update(text).digest("hex"), rendered)));
+      findings.push(...dockerfileFindings(rel, text, rel === "Dockerfile" && isUnchangedTemplateFile(rel, createHash4("sha256").update(text).digest("hex"), rendered)));
   }
   findings.push(...probeRule(f, sources));
   findings.push(...appKeyRule(f, io));
@@ -5307,15 +5471,15 @@ function preflight(folder, io, args = []) {
     io.print("dkod-migrate: preflight needs the dk- app's folder.");
     return 2;
   }
-  const dir = folder.startsWith("/") ? folder : join12(io.cwd, folder);
-  if (io.readFile(join12(dir, "package.json")) === null && io.readFile(join12(dir, "Dockerfile")) === null) {
+  const dir = folder.startsWith("/") ? folder : join13(io.cwd, folder);
+  if (io.readFile(join13(dir, "package.json")) === null && io.readFile(join13(dir, "Dockerfile")) === null) {
     io.print(`dkod-migrate: ${dir} has no package.json and no Dockerfile. Run preflight on the dk- app's folder.`);
     return 2;
   }
   const rulesFile = flagValue(args, "--rules");
   let overrides = {};
   if (rulesFile !== undefined) {
-    const text = io.readFile(rulesFile.startsWith("/") ? rulesFile : join12(io.cwd, rulesFile));
+    const text = io.readFile(rulesFile.startsWith("/") ? rulesFile : join13(io.cwd, rulesFile));
     if (text === null) {
       io.print(`dkod-migrate: ${rulesFile} is not there. Save the answer of dkoder.preflight.rules to it, or run preflight with no --rules.`);
       return 2;
@@ -5329,12 +5493,12 @@ function preflight(folder, io, args = []) {
   }
   const { findings, off } = preflightFindings(dir, io, overrides);
   const record = { ok: !findings.some((x) => x.level === "block"), findings, off, checkedAt: new Date().toISOString() };
-  io.writeFile(join12(dir, PREFLIGHT_FILE), `${JSON.stringify(record, null, 2)}
+  io.writeFile(join13(dir, PREFLIGHT_FILE), `${JSON.stringify(record, null, 2)}
 `);
   for (const x of findings) {
     io.print(`${x.level === "block" ? "BLOCK" : "warn"} ${x.rule}${x.file === null ? "" : ` ${x.file}${x.line === null ? "" : `:${String(x.line)}`}`}: ${x.why} Fix: ${x.fix}`);
   }
-  io.print(JSON.stringify({ ok: record.ok, blocks: findings.filter((x) => x.level === "block").length, warnings: findings.filter((x) => x.level === "warn").length, file: join12(dir, PREFLIGHT_FILE) }));
+  io.print(JSON.stringify({ ok: record.ok, blocks: findings.filter((x) => x.level === "block").length, warnings: findings.filter((x) => x.level === "warn").length, file: join13(dir, PREFLIGHT_FILE) }));
   return record.ok ? 0 : 1;
 }
 
@@ -5366,10 +5530,10 @@ var CHECKS = ["name", "age (pg_database file time / pg_stat_database.stats_reset
 var USE_OWN_STORE = "Snapshot the original's own store: its .env/.env.local URL, its running process (--original-url), or the --db-url the builder gives. Never make a database for the original or run its seed, fixtures, db push or reset to get data.";
 var NEW_APP_ONLY = "The original app has no data files and no local database this computer can copy. The migration is new-app-only: its tests run only on the dk- app. Ask the builder how the original reads its data. If it reads its database from its environment, run snapshot again with --db-url <url> or, with the original running, --original-url http://localhost:<port>. Never write .dkod/snapshot.json by hand.";
 var NO_DATABASE = "No database URL was found either. When the builder says the app keeps no data (a static app), and unless `dkod-db.mjs detect` says `uses_database: true`, it needs no database: skip step 4 (dkod-db.mjs import skips too). A JSON file in build_inputs is only imported by the code at build time: copy it with the code.";
-var join13 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join14 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var norm = (p) => p.replace(/\/\.\//g, "/").replace(/\/+/g, "/");
-var snapshotPath = (dir) => join13(dir, ".dkod/snapshot.json");
-var recordPath = (dir) => join13(dir, ".dkod/migration.json");
+var snapshotPath = (dir) => join14(dir, ".dkod/snapshot.json");
+var recordPath = (dir) => join14(dir, ".dkod/migration.json");
 var SKIP4 = ["node_modules", ".git", ".venv", ".next", "dist", "build", "vendor", ".worktrees"];
 var DATA2 = /\.(?:sqlite|sqlite3|db|db3)$/i;
 var FLAT = /\.(?:csv|json)$/i;
@@ -5391,7 +5555,7 @@ function checkSnapshot(dir, io) {
   }
   if (typeof r !== "object" || r === null || typeof r.seal !== "string" || typeof r.nonce !== "string" || sealOf(r, r.nonce) !== r.seal)
     return bad;
-  if (r.mode === "snapshot" && typeof r.scratch === "string" && r.scratch !== "" && io.readFile(join13(r.scratch, SEAL_FILE))?.trim() !== r.seal)
+  if (r.mode === "snapshot" && typeof r.scratch === "string" && r.scratch !== "" && io.readFile(join14(r.scratch, SEAL_FILE))?.trim() !== r.seal)
     return bad;
   return [];
 }
@@ -5490,7 +5654,7 @@ function copiedFile(original, files, value) {
   const raw = isUrl ? value.slice(5) : value;
   if (raw === "" || !isUrl && /^[a-z][a-z0-9+.-]*:/i.test(raw))
     return null;
-  const rel = norm(raw.startsWith("/") ? raw : join13(original, raw)).slice(norm(original).length).replace(/^\//, "");
+  const rel = norm(raw.startsWith("/") ? raw : join14(original, raw)).slice(norm(original).length).replace(/^\//, "");
   if (rel === "")
     return null;
   const copy = files.find((f) => norm(f).endsWith(`/${rel}`));
@@ -5501,7 +5665,7 @@ function relOfValue(original, value) {
   const raw = isUrl ? value.slice(5) : value;
   if (raw === "" || !isUrl && /^[a-z][a-z0-9+.-]*:/i.test(raw))
     return null;
-  const rel = norm(raw.startsWith("/") ? raw : join13(original, raw)).slice(norm(original).length).replace(/^\//, "");
+  const rel = norm(raw.startsWith("/") ? raw : join14(original, raw)).slice(norm(original).length).replace(/^\//, "");
   return rel === "" ? null : rel;
 }
 var ENV_READ = /(?:os\.environ(?:\.get)?\s*[\[(]\s*|os\.getenv\s*\(\s*|process\.env\s*\[\s*)["']([A-Za-z_][A-Za-z0-9_]*)["']|process\.env\.([A-Za-z_][A-Za-z0-9_]*)/;
@@ -5516,7 +5680,7 @@ function flatData(original, rels, named, mapText, io) {
     if (hit === undefined || found.has(hit))
       continue;
     if (/\.json$/i.test(hit)) {
-      const text = io.readFile(join13(original, hit));
+      const text = io.readFile(join14(original, hit));
       if (text === null || !parseJsonRows(text).ok)
         continue;
     }
@@ -5527,7 +5691,7 @@ function flatData(original, rels, named, mapText, io) {
     for (const file of rels) {
       if (!CODE3.test(file))
         continue;
-      const text = io.readFile(join13(original, file));
+      const text = io.readFile(join14(original, file));
       if (text === null || text.length > CODE_CAP)
         continue;
       for (const f of rest) {
@@ -5569,7 +5733,7 @@ function buildInputs(original, rels, candidates, io) {
   for (const file of rels) {
     if (!CODE3.test(file))
       continue;
-    const text = io.readFile(join13(original, file));
+    const text = io.readFile(join14(original, file));
     if (text === null || text.length > CODE_CAP)
       continue;
     for (const f of candidates) {
@@ -5723,7 +5887,7 @@ async function snapshot(folder, io, args = []) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder, and no <name>-archive beside it. Do step 1 of the dkod-migrate skill first.");
     return 2;
   }
-  const scratch = io.mkdtemp(join13(io.tmpdir(), "dkod-migrate-"));
+  const scratch = io.mkdtemp(join14(io.tmpdir(), "dkod-migrate-"));
   const id = (scratch.split(/[\\/]/).pop() ?? "run").replace(/^dkod-migrate-/, "").replace(/[^A-Za-z0-9]/g, "_");
   const files = [];
   const bases = [];
@@ -5734,9 +5898,9 @@ async function snapshot(folder, io, args = []) {
       named.push([k, v, "process"]);
   const walked = io.walk(original, SKIP4);
   for (const file of envFiles(walked))
-    for (const [k, v] of envPairs(io.readFile(join13(original, file))))
+    for (const [k, v] of envPairs(io.readFile(join14(original, file))))
       named.push([k, v, file]);
-  const flatFound = flatData(original, walked, named.map(([k, v]) => [k, v]), io.readFile(join13(dir, ".dkod/map/app-map.json")), io);
+  const flatFound = flatData(original, walked, named.map(([k, v]) => [k, v]), io.readFile(join14(dir, ".dkod/map/app-map.json")), io);
   const guessed = [...flatFound].filter(([f, how]) => /\.json$/i.test(f) && (how.how === "code" || how.how === "data-folder")).map(([f]) => f);
   const inputs = guessed.length === 0 ? [] : [...buildInputs(original, walked, guessed, io)].sort();
   for (const f of inputs)
@@ -5751,10 +5915,10 @@ async function snapshot(folder, io, args = []) {
   }
   for (const rel of picked) {
     const flat = flatFound.get(rel);
-    const to = join13(scratch, rel);
+    const to = join14(scratch, rel);
     await copyData(original, rel, to, present, io);
     files.push(to);
-    const base = join13(scratch, `.dkod-base/${rel}`);
+    const base = join14(scratch, `.dkod-base/${rel}`);
     io.copyFile(to, base);
     for (const side of SQLITE_SIDECARS)
       if (present.has(`${rel}${side}`) && io.size?.(`${to}${side}`) != null)
@@ -5873,9 +6037,9 @@ async function snapshot(folder, io, args = []) {
   record.nonce = randomBytes(16).toString("hex");
   record.seal = sealOf(record, record.nonce);
   if (!empty)
-    io.writeFile(join13(scratch, SEAL_FILE), record.seal);
+    io.writeFile(join14(scratch, SEAL_FILE), record.seal);
   if (!empty)
-    io.writeFile(join13(scratch, ENV_FILE2), Object.entries(env).map(([k, v]) => `${k}=${v.includes("'") ? `"${v}"` : `'${v}'`}
+    io.writeFile(join14(scratch, ENV_FILE2), Object.entries(env).map(([k, v]) => `${k}=${v.includes("'") ? `"${v}"` : `'${v}'`}
 `).join(""));
   io.writeFile(snapshotPath(dir), `${JSON.stringify(record, null, 2)}
 `);
@@ -5884,10 +6048,10 @@ async function snapshot(folder, io, args = []) {
 }
 var SQLITE_SIDECARS = ["-wal"];
 async function copyData(original, rel, to, present, io) {
-  io.copyFile(join13(original, rel), to);
+  io.copyFile(join14(original, rel), to);
   if (!DATA2.test(rel) || !present.has(`${rel}-wal`))
     return;
-  io.copyFile(join13(original, `${rel}-wal`), `${to}-wal`);
+  io.copyFile(join14(original, `${rel}-wal`), `${to}-wal`);
   if (!io.hasTool("sqlite3"))
     return;
   const res = await io.run("sqlite3", [to, "PRAGMA journal_mode=DELETE;"], {}, io.cwd).catch(() => null);
@@ -5903,10 +6067,10 @@ function diskShort(picked, present, original, io) {
     return null;
   let need = 0;
   for (const rel of picked) {
-    need += io.size(join13(original, rel)) ?? 0;
+    need += io.size(join14(original, rel)) ?? 0;
     for (const side of SQLITE_SIDECARS)
       if (present.has(`${rel}${side}`))
-        need += io.size(join13(original, `${rel}${side}`)) ?? 0;
+        need += io.size(join14(original, `${rel}${side}`)) ?? 0;
   }
   need = need * 2 + 256 * 1024 * 1024;
   const dir = io.tmpdir();
@@ -5973,13 +6137,13 @@ async function runMigrateCli(argv, io) {
   if (command === "stop-servers" && folder !== undefined)
     return await stopServersCommand(argv.slice(2), io);
   if (command === "install-restart" && folder !== undefined) {
-    const to = join13(folder === "" ? io.cwd : folder, "tests/parity/restart.ts");
+    const to = join14(folder === "" ? io.cwd : folder, "tests/parity/restart.ts");
     io.writeFile(to, PARITY_RESTART_SOURCE);
     io.print(JSON.stringify({ ok: true, file: to }));
     return 0;
   }
   if (command === "install-files" && folder !== undefined) {
-    const to = join13(folder === "" ? io.cwd : folder, "src/dkod-files.ts");
+    const to = join14(folder === "" ? io.cwd : folder, "src/dkod-files.ts");
     io.writeFile(to, DKOD_FILES_SOURCE);
     io.print(JSON.stringify({ ok: true, file: to }));
     return 0;
@@ -6014,7 +6178,7 @@ async function runMigrateCli(argv, io) {
   return 2;
 }
 
-var TIMEOUT_MS2 = 5000;
+var TIMEOUT_MS3 = 5000;
 var PAGE_CAP = 300;
 var ASSET_CAP = 100;
 var BODY_MAX = 2000000;
@@ -6036,7 +6200,7 @@ async function discoverRuntime(baseUrl, mapped, codeRoutes, io) {
       if (new URL(cur).origin !== origin)
         return null;
       const ctl = new AbortController;
-      const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS2);
+      const timer = setTimeout(() => ctl.abort(), TIMEOUT_MS3);
       try {
         const res = await doFetch(cur, { redirect: "manual", signal: ctl.signal });
         const loc = res.headers.get("location");
@@ -6168,7 +6332,7 @@ async function discoverRuntime(baseUrl, mapped, codeRoutes, io) {
   return out;
 }
 
-var join14 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var join15 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var SKIP5 = ["node_modules", ".git", ".venv", ".next", "dist", "build", "vendor", ".dkod", "__pycache__"];
 var ASSET_KINDS = ["css", "font", "icon", "image"];
 var TEXT_MAX2 = 200;
@@ -6445,9 +6609,9 @@ function skipArgs(text, from) {
   }
   return i;
 }
-var HEALTH = "(?:\\/[\\w.-]+)*\\/(?:health|healthz|readyz|ready|readiness|livez|live|ping)";
-var HEALTH_OPTION = new RegExp(`\\b(?:[\\w$]*(?:health|probe|readiness|liveness)[\\w$]*|path)["']?\\s*[:=]\\s*(["'\`])(${HEALTH})\\1`, "gi");
-var HEALTH_URL = new RegExp(`\\b(?:req|request)\\.url\\s*(?:={2,3}\\s*|\\.startsWith\\(\\s*)(["'\`])(${HEALTH})\\1`, "g");
+var HEALTH2 = "(?:\\/[\\w.-]+)*\\/(?:health|healthz|readyz|ready|readiness|livez|live|ping)";
+var HEALTH_OPTION = new RegExp(`\\b(?:[\\w$]*(?:health|probe|readiness|liveness)[\\w$]*|path)["']?\\s*[:=]\\s*(["'\`])(${HEALTH2})\\1`, "gi");
+var HEALTH_URL = new RegExp(`\\b(?:req|request)\\.url\\s*(?:={2,3}\\s*|\\.startsWith\\(\\s*)(["'\`])(${HEALTH2})\\1`, "g");
 var toMethod = (m) => {
   const up = m.toUpperCase();
   return up === "GET" || up === "POST" || up === "PUT" || up === "PATCH" || up === "DELETE" ? up : "ANY";
@@ -6457,7 +6621,7 @@ function packageDirs(files, needle, io, original) {
   for (const f of files) {
     if (f !== "package.json" && !f.endsWith("/package.json"))
       continue;
-    if (needle.test(io.readFile(join14(original, f)) ?? ""))
+    if (needle.test(io.readFile(join15(original, f)) ?? ""))
       out.push(f.slice(0, f.length - "package.json".length));
   }
   return out;
@@ -6488,7 +6652,7 @@ function fileRoutes(files, io, original) {
   const out = [];
   const add = (path, file, method = "GET") => out.push({ path: normalizeRoute(path), method, file, relative: false });
   const addHandler = (path, file) => {
-    for (const method of handlerMethods(io.readFile(join14(original, file)) ?? ""))
+    for (const method of handlerMethods(io.readFile(join15(original, file)) ?? ""))
       add(path, file, method);
   };
   const next = packageDirs(files, /"next"\s*:/, io, original);
@@ -6575,7 +6739,7 @@ function sourceRoutes(files, io, original) {
     if (IS_TEST.test(f))
       continue;
     if (/(?:^|\/)netlify\.toml$/.test(f)) {
-      const toml = io.readFile(join14(original, f));
+      const toml = io.readFile(join15(original, f));
       for (const m of (toml ?? "").matchAll(/^\s*from\s*=\s*(["'])(\/[^"']*)\1/gm)) {
         if (!SPA_CATCH_ALL.test(m[2]) && !/\s/.test(m[2]))
           out.push({ path: normalizeRoute(m[2]), method: "ANY", file: f, relative: false });
@@ -6584,7 +6748,7 @@ function sourceRoutes(files, io, original) {
     }
     if (!CODE4.test(f) && !PY.test(f))
       continue;
-    const text = io.readFile(join14(original, f));
+    const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
     const add = (path, method = "GET") => {
@@ -6676,7 +6840,7 @@ function discoverBunExtras(original, io) {
   for (const f of io.walk(original, SKIP5)) {
     if (IS_TEST.test(f) || !CODE4.test(f))
       continue;
-    const text = io.readFile(join14(original, f));
+    const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
     if (/\bpathname\s*(?:==|===|!=|!==)/.test(text) || /(?:==|===|!=|!==)\s*(?:[\w$.]*\.)?pathname\b/.test(text))
@@ -6721,13 +6885,13 @@ function discoverTables(original, io) {
     if (IS_TEST.test(f))
       continue;
     if (/(?:^|\/)data\/.+\.csv$/i.test(f)) {
-      const header = (io.readFile(join14(original, f)) ?? "").split(/\r?\n/, 1)[0] ?? "";
+      const header = (io.readFile(join15(original, f)) ?? "").split(/\r?\n/, 1)[0] ?? "";
       put((f.split("/").pop() ?? f).replace(/\.csv$/i, ""), header.split(",").map((c) => bare(c.trim())).filter((c) => c !== ""));
       continue;
     }
     if (!/\.sql$/i.test(f) && !CODE4.test(f) && !PY.test(f))
       continue;
-    const raw = io.readFile(join14(original, f));
+    const raw = io.readFile(join15(original, f));
     if (raw === null)
       continue;
     const text = raw.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ");
@@ -6777,7 +6941,7 @@ function discoverSettings(original, io) {
     if (IS_TEST.test(f) && ENV_FILE3.test(base))
       continue;
     if (ENV_FILE3.test(base) && !CODE4.test(base) && !PY.test(base) && !VUE.test(base)) {
-      for (const line of (io.readFile(join14(original, f)) ?? "").split(/\r?\n/)) {
+      for (const line of (io.readFile(join15(original, f)) ?? "").split(/\r?\n/)) {
         const key = /^\s*(?:export\s+)?([A-Za-z_]\w*)\s*=/.exec(line)?.[1];
         if (key !== undefined)
           names.add(key);
@@ -6786,7 +6950,7 @@ function discoverSettings(original, io) {
     }
     if (IS_TEST.test(f) || !CODE4.test(f) && !PY.test(f) && !VUE.test(f))
       continue;
-    const raw = io.readFile(join14(original, f));
+    const raw = io.readFile(join15(original, f));
     if (raw === null)
       continue;
     const text = codeOf(f, raw);
@@ -6827,13 +6991,13 @@ function discoverColors(original, io) {
     if (/\.[cm]?[jt]sx?$/.test(f)) {
       if (IS_TEST.test(f))
         continue;
-      for (const c of colorsInCode(io.readFile(join14(original, f)) ?? ""))
+      for (const c of colorsInCode(io.readFile(join15(original, f)) ?? ""))
         colors.add(c);
       continue;
     }
     if (!/\.(?:css|scss|sass|less)$/i.test(f))
       continue;
-    for (const c of colorsInCss(io.readFile(join14(original, f)) ?? ""))
+    for (const c of colorsInCss(io.readFile(join15(original, f)) ?? ""))
       colors.add(c);
   }
   return [...colors].sort();
@@ -6845,7 +7009,7 @@ function discoverFunctions(original, io) {
   for (const f of io.walk(original, SKIP5)) {
     if (IS_TEST.test(f) || !CODE4.test(f) && !PY.test(f) && !VUE.test(f))
       continue;
-    const raw = io.readFile(join14(original, f));
+    const raw = io.readFile(join15(original, f));
     if (raw === null)
       continue;
     const text = codeOf(f, raw);
@@ -6868,7 +7032,7 @@ function discoverFunctions(original, io) {
   return [...names].sort();
 }
 function queryId(q) {
-  return `q:${createHash4("sha256").update(normalizeQuery(q)).digest("hex").slice(0, 12)}`;
+  return `q:${createHash5("sha256").update(normalizeQuery(q)).digest("hex").slice(0, 12)}`;
 }
 function normalizeQuery(sql) {
   return sql.replace(/\s+/g, " ").trim().replace(/\s*;$/, "");
@@ -6880,7 +7044,7 @@ function discoverQueries(original, io) {
   for (const f of io.walk(original, SKIP5)) {
     if (IS_TEST.test(f) || !CODE4.test(f) && !PY.test(f) && !VUE.test(f) && !/\.(?:html?|sql)$/i.test(f))
       continue;
-    const text = io.readFile(join14(original, f));
+    const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
     for (const m of text.matchAll(LITERAL)) {
@@ -6922,7 +7086,7 @@ function scanFonts(original, io) {
   for (const f of io.walk(original, SKIP5)) {
     if (IS_TEST.test(f) || !STYLE.test(f) && !CODE4.test(f) && !MARKUP.test(f))
       continue;
-    const text = io.readFile(join14(original, f));
+    const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
     for (const name of fontsIn(text, STYLE.test(f), stacks))
@@ -6974,7 +7138,7 @@ function discoverButtons(original, io) {
   for (const f of io.walk(original, SKIP5)) {
     if (IS_TEST.test(f) || !CODE4.test(f) && !MARKUP.test(f))
       continue;
-    const text = io.readFile(join14(original, f));
+    const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
     idsIn(text, buttons, tooltips);
@@ -7004,7 +7168,7 @@ function discoverServices(original, io) {
     const plain = HOST_FILE.test(f) || ENV_FILE3.test(f.split("/").pop()) && !CODE4.test(f) && !py;
     if (IS_TEST.test(f) || !isPkg && !plain && !CODE4.test(f) && !py)
       continue;
-    const raw = io.readFile(join14(original, f));
+    const raw = io.readFile(join15(original, f));
     if (raw === null)
       continue;
     if (isPkg) {
@@ -7071,7 +7235,7 @@ function installedServers(map, original, io) {
   ];
   for (const f of io.walk(original, SKIP5)) {
     const base = f.split("/").pop();
-    const text = /^package\.json$|^requirements[\w.-]*\.txt$|^pyproject\.toml$/.test(base) ? io.readFile(join14(original, f)) : null;
+    const text = /^package\.json$|^requirements[\w.-]*\.txt$|^pyproject\.toml$/.test(base) ? io.readFile(join15(original, f)) : null;
     if (text === null)
       continue;
     let deps;
@@ -7130,11 +7294,11 @@ function recordsDevOverlay(value, top = true) {
 }
 function devOverlayStates(mapDir, io) {
   const out = [];
-  for (const rel of io.walk(join14(mapDir, "design"), [])) {
+  for (const rel of io.walk(join15(mapDir, "design"), [])) {
     const m = /^pages[/]([^/]+)[/]([^/]+)[.]json$/.exec(rel);
     if (m === null)
       continue;
-    const parsed = readJson(io.readFile(join14(join14(mapDir, "design"), rel)));
+    const parsed = readJson(io.readFile(join15(join15(mapDir, "design"), rel)));
     if (parsed.ok && recordsDevOverlay(parsed.value))
       out.push(`${m[1]}/${m[2]}`);
   }
@@ -7142,11 +7306,11 @@ function devOverlayStates(mapDir, io) {
 }
 function frameStates(mapDir, io) {
   const out = [];
-  for (const rel of io.walk(join14(mapDir, "design"), [])) {
+  for (const rel of io.walk(join15(mapDir, "design"), [])) {
     const m = /^pages[/]([^/]+)[/]([^/]+)[.]json$/.exec(rel);
     if (m === null)
       continue;
-    const parsed = readJson(io.readFile(join14(join14(mapDir, "design"), rel)));
+    const parsed = readJson(io.readFile(join15(join15(mapDir, "design"), rel)));
     const frames = parsed.ok && typeof parsed.value === "object" && parsed.value !== null ? parsed.value.frames : undefined;
     if (Array.isArray(frames) && frames.length > 0 && frames.every((f) => typeof f === "string"))
       out.push(`${m[1]}/${m[2]}`);
@@ -7161,18 +7325,18 @@ async function checkMap(folder, io, args = []) {
   const flag = args.findIndex((a) => a === "--original-url" || a.startsWith("--original-url="));
   const originalUrl = flag < 0 ? "" : args[flag].startsWith("--original-url=") ? args[flag].slice(15) : args[flag + 1] ?? "";
   const dir = folder === "" ? io.cwd : folder;
-  const original = originalOf(io.readFile(join14(dir, ".dkod/migration.json")));
+  const original = originalOf(io.readFile(join15(dir, ".dkod/migration.json")));
   if (original === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
   }
-  const mapDir = join14(dir, ".dkod/map");
+  const mapDir = join15(dir, ".dkod/map");
   const problems = [];
   const missing = [];
   const noShot = [];
   const counts = { routes: 0, pages: 0, stores: 0, tables: 0, services: 0, settings: 0, queries: 0, functions: 0, design: 0, found_routes: 0, screenshots: 0, assets: 0 };
-  const parsed = readJson(io.readFile(join14(mapDir, "app-map.json")));
-  const designFiles = new Set(io.walk(join14(mapDir, "design"), []));
+  const parsed = readJson(io.readFile(join15(mapDir, "app-map.json")));
+  const designFiles = new Set(io.walk(join15(mapDir, "design"), []));
   let map = null;
   if (!parsed.ok)
     problems.push(`app-map.json: ${parsed.why}`);
@@ -7320,10 +7484,10 @@ async function checkMap(folder, io, args = []) {
   for (const s of devOverlayPages)
     problems.push(`design/pages/${s}.json: the capture shows a framework dev overlay (dev_overlay). Run the original's production build and start (Next.js: next build, then next start), never a dev server, and capture ${s} again`);
   const framed = new Set(frameStates(mapDir, io));
-  for (const f of io.walk(join14(dir, "tests/parity"), ["node_modules"])) {
+  for (const f of io.walk(join15(dir, "tests/parity"), ["node_modules"])) {
     if (!/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(f))
       continue;
-    problems.push(...designProblems(testBlocks(io.readFile(join14(dir, `tests/parity/${f}`)) ?? ""), designFramed(framed)));
+    problems.push(...designProblems(testBlocks(io.readFile(join15(dir, `tests/parity/${f}`)) ?? ""), designFramed(framed)));
   }
   const byImage = new Map;
   for (const page of pages) {
@@ -7332,12 +7496,12 @@ async function checkMap(folder, io, args = []) {
     const rel = `pages/${pageSlug(page.path)}/default.png`;
     if (!designFiles.has(rel))
       continue;
-    const sha = io.sha256([join14(join14(mapDir, "design"), rel)]);
+    const sha = io.sha256([join15(join15(mapDir, "design"), rel)]);
     byImage.set(sha, [...byImage.get(sha) ?? [], page.path]);
   }
   const shotPages = [...byImage.values()].reduce((n, g) => n + g.length, 0);
   const placeholders = [...byImage.values()].filter((g) => g.length >= 3 || g.length === shotPages && shotPages >= 2).flat();
-  const assets = readJson(io.readFile(join14(mapDir, "assets/assets.json")));
+  const assets = readJson(io.readFile(join15(mapDir, "assets/assets.json")));
   if (!assets.ok)
     problems.push(`assets/assets.json: ${assets.why}`);
   else if (!Array.isArray(assets.value))
@@ -7430,7 +7594,7 @@ function walk(dir, skip) {
     for (const name of names) {
       if (skip.includes(name))
         continue;
-      const full = join15(at, name);
+      const full = join16(at, name);
       const next = rel === "" ? name : `${rel}/${name}`;
       let dirEntry;
       try {
@@ -7474,7 +7638,7 @@ var io = {
     writeFileSync(path, text, "utf8");
   },
   sha256: (paths) => {
-    const hash = createHash5("sha256");
+    const hash = createHash6("sha256");
     for (const path of paths)
       hash.update(readFileSync(path));
     return hash.digest("hex");
@@ -7520,7 +7684,7 @@ var io = {
         return [];
       }
     })
-  ].some((dir) => dir !== "" && existsSync(join15(dir, program))),
+  ].some((dir) => dir !== "" && existsSync(join16(dir, program))),
   print: (line) => process.stdout.write(`${line}
 `),
   run: (cmd, args, env, cwd) => new Promise((resolve) => {
