@@ -2403,7 +2403,115 @@ function localStoreProblems(sources, read) {
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+
+import { spawnSync } from "node:child_process";
 var join3 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
+var numbers = (text) => (text ?? "").split(/[\s,]+/).filter((s) => /^[0-9]+$/.test(s)).map(Number);
+var KILL_WAIT_MS = 1500;
+var alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+var signal = (pid, sig, group, platform = process.platform, run = spawnSync) => {
+  if (platform === "win32") {
+    if (!alive(pid))
+      return;
+    run("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(group ? -pid : pid, sig);
+  } catch {}
+};
+function recorded(runDir, extraPorts, io) {
+  const pids = new Set;
+  const ports = new Set(numbers(extraPorts ?? ""));
+  for (const n of numbers(io.readFile(join3(runDir, "pids"))))
+    pids.add(n);
+  for (const n of numbers(io.readFile(join3(runDir, "ports"))))
+    ports.add(n);
+  return { pids: [...pids], ports: [...ports] };
+}
+async function listeners(port, io) {
+  if (!io.hasTool("lsof"))
+    return null;
+  const res = await io.run("lsof", ["-nP", `-iTCP:${String(port)}`, "-sTCP:LISTEN", "-t"], {}, io.cwd);
+  return numbers(res.stdout);
+}
+async function stopServers(runDir, extraPorts, io) {
+  const { pids, ports } = recorded(runDir, extraPorts, io);
+  const problems = [];
+  const table = new Map;
+  if (io.hasTool("ps")) {
+    for (const line of (await io.run("ps", ["-A", "-o", "pid=,ppid=,pgid="], {}, io.cwd)).stdout.split(`
+`)) {
+      const [pid, ppid, pgid] = numbers(line);
+      if (pid !== undefined && ppid !== undefined && pgid !== undefined)
+        table.set(pid, { ppid, pgid });
+    }
+  }
+  const targets = new Map;
+  const add = (pid) => {
+    if (pid === process.pid || pid <= 1 || targets.has(pid))
+      return;
+    targets.set(pid, table.get(pid)?.pgid === pid && table.get(process.pid)?.pgid !== pid);
+    for (const [child, info] of table)
+      if (info.ppid === pid)
+        add(child);
+  };
+  for (const pid of pids)
+    if (table.has(pid))
+      add(pid);
+  const stopped = [...targets.keys()].filter(alive);
+  for (const [pid, group] of targets)
+    signal(pid, "SIGTERM", group);
+  const deadline = Date.now() + KILL_WAIT_MS;
+  while (Date.now() < deadline && stopped.some(alive))
+    await new Promise((r) => setTimeout(r, 50));
+  for (const [pid, group] of targets) {
+    if (alive(pid))
+      signal(pid, "SIGKILL", group);
+  }
+  if (pids.length > 0)
+    io.writeFile(join3(runDir, "pids"), "");
+  await new Promise((r) => setTimeout(r, 100));
+  for (const port of ports) {
+    const held = await listeners(port, io);
+    if (held === null)
+      problems.push(`port ${String(port)}: lsof is not installed, so the check that nothing listens there cannot run`);
+    else if (held.length > 0)
+      problems.push(`port ${String(port)} is still held by PID ${held.join(", ")}: stop it (it was not recorded in ${runDir}), then run stop-servers again`);
+  }
+  if (ports.length === 0)
+    problems.push(`no port to check: ${runDir}/ports is empty or missing. Pass --ports <a,b> (the parity ports), or let restartApp() record them`);
+  return { ok: problems.length === 0, ports, stopped, problems };
+}
+function flagValue(args, name) {
+  for (let i = 0;i < args.length; i++) {
+    const a = args[i];
+    if (a === name)
+      return args[i + 1];
+    if (a.startsWith(`${name}=`))
+      return a.slice(name.length + 1);
+  }
+  return;
+}
+async function stopServersCommand(args, io) {
+  const runDir = flagValue(args, "--run-dir");
+  if (runDir === undefined || runDir === "") {
+    io.print("dkod-migrate: stop-servers needs --run-dir <the run's mktemp folder>: stop-servers <folder> --run-dir <dir> [--ports a,b]");
+    return 2;
+  }
+  const res = await stopServers(runDir, flagValue(args, "--ports"), io);
+  io.print(JSON.stringify({ ok: res.ok, ports: res.ports, stopped: res.stopped, problems: res.problems }));
+  return res.ok ? 0 : 1;
+}
+
+var join4 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var START_WAIT_MS = 60000;
 function envFileValues(text) {
@@ -2454,7 +2562,7 @@ async function get(base, path, io) {
   }
 }
 function startScript(dir, io) {
-  const text = io.readFile(join3(dir, "package.json"));
+  const text = io.readFile(join4(dir, "package.json"));
   try {
     const start = text === null ? undefined : JSON.parse(text).scripts?.start;
     return typeof start === "string" && start.trim() !== "" ? start : null;
@@ -2464,14 +2572,14 @@ function startScript(dir, io) {
 }
 var STATIC_OUTPUT_DIRS = ["dist", "build", "out", "public"];
 function staticApp(dir, io) {
-  const docker = io.readFile(join3(dir, "Dockerfile"));
+  const docker = io.readFile(join4(dir, "Dockerfile"));
   if (docker === null || !/^\s*FROM\s+\S*nginx\S*/im.test(docker))
     return false;
-  return io.readFile(join3(dir, "nginx.conf")) !== null;
+  return io.readFile(join4(dir, "nginx.conf")) !== null;
 }
 function staticOutputDir(dir, io) {
   for (const name of STATIC_OUTPUT_DIRS)
-    if (io.readFile(join3(dir, `${name}/index.html`)) !== null)
+    if (io.readFile(join4(dir, `${name}/index.html`)) !== null)
       return name;
   return null;
 }
@@ -2510,14 +2618,14 @@ var ASGI_APP = /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.|starlette\.appli
 var UVICORN_TARGET = /\buvicorn\b[^\n]*?["'\s]([A-Za-z_][\w.]*:[A-Za-z_]\w*)\b/;
 function asgiTarget(dir, io) {
   for (const f of ["Procfile", "Dockerfile", "start.sh"]) {
-    const m = UVICORN_TARGET.exec(io.readFile(join3(dir, f)) ?? "");
+    const m = UVICORN_TARGET.exec(io.readFile(join4(dir, f)) ?? "");
     if (m !== null)
       return m[1];
   }
   const depth = (p) => p.split("/").length;
   const files = io.walk(dir, PY_SKIP).filter((f) => /^[\w/]+\.py$/.test(f)).sort((a, b) => depth(a) - depth(b) || a.localeCompare(b));
   for (const f of files) {
-    const m = ASGI_APP.exec(io.readFile(join3(dir, f)) ?? "");
+    const m = ASGI_APP.exec(io.readFile(join4(dir, f)) ?? "");
     if (m === null)
       continue;
     const src = f.startsWith("src/");
@@ -2534,20 +2642,20 @@ function startCommand(dir, io, override) {
   if (staticApp(dir, io)) {
     const out = staticOutputDir(dir, io);
     if (out !== null) {
-      const conf = nginxConf(io.readFile(join3(dir, "nginx.conf")) ?? "");
+      const conf = nginxConf(io.readFile(join4(dir, "nginx.conf")) ?? "");
       const env = { STATIC_DIR: out, SPA_FALLBACK: conf.spaFallback ? "1" : "0" };
       if (conf.healthz !== null)
         Object.assign(env, { HEALTHZ_BODY: conf.healthz.body, HEALTHZ_TYPE: conf.healthz.type });
       return { stack: "static", cmd: "bun", args: ["-e", STATIC_SERVER], label: "static (nginx)", env };
     }
   }
-  const pyproject = io.readFile(join3(dir, "pyproject.toml")) !== null;
-  if (!pyproject && io.readFile(join3(dir, "requirements.txt")) === null)
+  const pyproject = io.readFile(join4(dir, "pyproject.toml")) !== null;
+  if (!pyproject && io.readFile(join4(dir, "requirements.txt")) === null)
     return null;
   const target = asgiTarget(dir, io);
   if (target === null)
     return null;
-  const venv = [".venv/bin/uvicorn", "venv/bin/uvicorn"].find((p) => io.realpath(join3(dir, p)) !== null);
+  const venv = [".venv/bin/uvicorn", "venv/bin/uvicorn"].find((p) => io.realpath(join4(dir, p)) !== null);
   const uvicorn = venv ?? (pyproject && io.hasTool("uv") ? "uv run uvicorn" : "python3 -m uvicorn");
   const label = `${uvicorn} ${target} --host 127.0.0.1 --port $PORT`;
   return { stack: "python", cmd: "sh", args: ["-c", `exec ${label.replace("$PORT", '"$PORT"')}`], label };
@@ -2557,7 +2665,7 @@ async function startApp(dir, io, start) {
   const base = `http://127.0.0.1:${String(port)}`;
   const env = {
     ...process.env,
-    ...envFileValues(io.readFile(join3(dir, ".env.local"))),
+    ...envFileValues(io.readFile(join4(dir, ".env.local"))),
     ...start.env ?? {},
     NODE_ENV: "production",
     PORT: String(port)
@@ -2604,121 +2712,20 @@ async function startApp(dir, io, start) {
       return { ok: false, why: `The app ${said} on ${base} within ${String(START_WAIT_MS / 1000)} seconds${exited ? " (it stopped)" : ""}. ${lastLine()}`.trim() };
     },
     async stop() {
-      if (pid === undefined)
-        return;
-      for (const sig of ["SIGTERM", "SIGKILL"]) {
-        if (exited)
-          return;
-        try {
-          process.kill(-pid, sig);
-        } catch {
-          return;
+      try {
+        for (const sig of ["SIGTERM", "SIGKILL"]) {
+          if (pid === undefined || exited)
+            break;
+          signal(pid, sig, true);
+          for (let i = 0;i < 20 && !exited; i++)
+            await sleep(100);
         }
-        for (let i = 0;i < 20 && !exited; i++)
-          await sleep(100);
+      } finally {
+        child.stderr?.destroy();
+        child.unref();
       }
     }
   };
-}
-
-var join4 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
-var numbers = (text) => (text ?? "").split(/[\s,]+/).filter((s) => /^[0-9]+$/.test(s)).map(Number);
-var KILL_WAIT_MS = 1500;
-var alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-var signal = (pid, sig, group) => {
-  try {
-    process.kill(group ? -pid : pid, sig);
-  } catch {}
-};
-function recorded(runDir, extraPorts, io) {
-  const pids = new Set;
-  const ports = new Set(numbers(extraPorts ?? ""));
-  for (const n of numbers(io.readFile(join4(runDir, "pids"))))
-    pids.add(n);
-  for (const n of numbers(io.readFile(join4(runDir, "ports"))))
-    ports.add(n);
-  return { pids: [...pids], ports: [...ports] };
-}
-async function listeners(port, io) {
-  if (!io.hasTool("lsof"))
-    return null;
-  const res = await io.run("lsof", ["-nP", `-iTCP:${String(port)}`, "-sTCP:LISTEN", "-t"], {}, io.cwd);
-  return numbers(res.stdout);
-}
-async function stopServers(runDir, extraPorts, io) {
-  const { pids, ports } = recorded(runDir, extraPorts, io);
-  const problems = [];
-  const table = new Map;
-  if (io.hasTool("ps")) {
-    for (const line of (await io.run("ps", ["-A", "-o", "pid=,ppid=,pgid="], {}, io.cwd)).stdout.split(`
-`)) {
-      const [pid, ppid, pgid] = numbers(line);
-      if (pid !== undefined && ppid !== undefined && pgid !== undefined)
-        table.set(pid, { ppid, pgid });
-    }
-  }
-  const targets = new Map;
-  const add = (pid) => {
-    if (pid === process.pid || pid <= 1 || targets.has(pid))
-      return;
-    targets.set(pid, table.get(pid)?.pgid === pid && table.get(process.pid)?.pgid !== pid);
-    for (const [child, info] of table)
-      if (info.ppid === pid)
-        add(child);
-  };
-  for (const pid of pids)
-    if (table.has(pid))
-      add(pid);
-  const stopped = [...targets.keys()].filter(alive);
-  for (const [pid, group] of targets)
-    signal(pid, "SIGTERM", group);
-  const deadline = Date.now() + KILL_WAIT_MS;
-  while (Date.now() < deadline && stopped.some(alive))
-    await new Promise((r) => setTimeout(r, 50));
-  for (const [pid, group] of targets) {
-    if (alive(pid))
-      signal(pid, "SIGKILL", group);
-  }
-  if (pids.length > 0)
-    io.writeFile(join4(runDir, "pids"), "");
-  await new Promise((r) => setTimeout(r, 100));
-  for (const port of ports) {
-    const held = await listeners(port, io);
-    if (held === null)
-      problems.push(`port ${String(port)}: lsof is not installed, so the check that nothing listens there cannot run`);
-    else if (held.length > 0)
-      problems.push(`port ${String(port)} is still held by PID ${held.join(", ")}: stop it (it was not recorded in ${runDir}), then run stop-servers again`);
-  }
-  if (ports.length === 0)
-    problems.push(`no port to check: ${runDir}/ports is empty or missing. Pass --ports <a,b> (the parity ports), or let restartApp() record them`);
-  return { ok: problems.length === 0, ports, stopped, problems };
-}
-function flagValue(args, name) {
-  for (let i = 0;i < args.length; i++) {
-    const a = args[i];
-    if (a === name)
-      return args[i + 1];
-    if (a.startsWith(`${name}=`))
-      return a.slice(name.length + 1);
-  }
-  return;
-}
-async function stopServersCommand(args, io) {
-  const runDir = flagValue(args, "--run-dir");
-  if (runDir === undefined || runDir === "") {
-    io.print("dkod-migrate: stop-servers needs --run-dir <the run's mktemp folder>: stop-servers <folder> --run-dir <dir> [--ports a,b]");
-    return 2;
-  }
-  const res = await stopServers(runDir, flagValue(args, "--ports"), io);
-  io.print(JSON.stringify({ ok: res.ok, ports: res.ports, stopped: res.stopped, problems: res.problems }));
-  return res.ok ? 0 : 1;
 }
 
 var join5 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
@@ -7531,3 +7538,4 @@ var io = {
   })
 };
 process.exitCode = await runMigrateCli(process.argv.slice(2), io);
+setTimeout(() => process.exit(), 5000).unref();
