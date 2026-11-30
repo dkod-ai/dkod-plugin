@@ -4496,6 +4496,7 @@ export async function serveFile(req: Request, key: string): Promise<Response> {
 }
 `;
 
+import { resolve as resolve2 } from "node:path";
 var base3 = (p) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? "";
 var parent = (p) => {
   const s = p.replace(/[\\/]+$/, "");
@@ -4504,11 +4505,23 @@ var parent = (p) => {
 };
 var join11 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var ARCHIVE_SUFFIX = "-archive";
+function recordedOriginal(dk, original, io) {
+  try {
+    const recorded = JSON.parse(io.readFile(join11(dk, ".dkod/files.json")) ?? "null")?.original;
+    if (typeof recorded !== "string" || recorded === "")
+      return false;
+    const key = (p) => process.platform === "win32" ? resolve2(p).toLowerCase() : resolve2(p);
+    return [recorded, io.realpath(recorded)].some((p) => p !== null && key(p) === key(original));
+  } catch {
+    return false;
+  }
+}
 function switchRefusal(dk, original, io) {
   const name = base3(original);
   const dkName = base3(dk);
-  if (name === "" || dkName.toLowerCase() === name.toLowerCase() || !dkName.toLowerCase().endsWith(name.toLowerCase()) || dkName.length === name.length) {
-    return `${dk} is not the dk- folder of ${original}: its name must be the prefix (dk-) and then ${name}.`;
+  const byName = dkName.toLowerCase() !== name.toLowerCase() && dkName.toLowerCase().endsWith(name.toLowerCase()) && dkName.length !== name.length;
+  if (name === "" || dk === original || !byName && !recordedOriginal(dk, original, io)) {
+    return `${dk} is not the dk- folder of ${original}: its name must be the prefix (dk-) and then ${name}, or its .dkod/files.json (step 4b) must name ${original} as the original.`;
   }
   if (parent(dk) !== parent(original))
     return `${dk} and ${original} are not in the same folder, so nothing was renamed.`;
@@ -4566,7 +4579,7 @@ function switchFolders(dkFolder, originalFolder, io) {
   return 0;
 }
 
-import { join as join12, resolve as resolve2, relative, sep, isAbsolute } from "node:path";
+import { join as join12, resolve as resolve3, relative, sep, isAbsolute } from "node:path";
 var ENV_FILES = [".env", ".env.local", ".env.development", ".env.development.local", ".env.production", ".env.production.local"];
 var ENV_KEY = /(^|_)(DIR|PATH|ROOT|FOLDER|DIRECTORY)$/;
 var PATHLIKE = /^(\/|~\/|\.\.?\/)/;
@@ -4635,7 +4648,7 @@ function urlPrefixes(original, io) {
 }
 function movedFolder(named, root, io) {
   const parts = named.split(/[\\/]/).filter(Boolean);
-  const bases = [root, resolve2(root, ".."), resolve2(root, "../..")];
+  const bases = [root, resolve3(root, ".."), resolve3(root, "../..")];
   for (let i = 0;i <= parts.length - 2; i++) {
     const tail = parts.slice(i).join("/");
     for (const base of bases) {
@@ -4658,7 +4671,7 @@ async function findFileGroups(original, io, notFound, given = {}, excluded) {
     named.push({ key, value });
   for (const { key, value } of named) {
     const raw = value.startsWith("~/") && home !== "" ? join12(home, value.slice(2)) : value;
-    const target = isAbsolute(raw) ? raw : resolve2(root, raw);
+    const target = isAbsolute(raw) ? raw : resolve3(root, raw);
     let real = io.realpath(target);
     let movedFrom = null;
     if (real === null) {
@@ -4816,7 +4829,7 @@ async function switchedOriginal(dir, io) {
   const here = io.realpath(dir);
   if (here === null)
     return null;
-  const archive = io.realpath(`${resolve2(here, "..")}${sep}${baseName2(here)}-archive`);
+  const archive = io.realpath(`${resolve3(here, "..")}${sep}${baseName2(here)}-archive`);
   if (archive === null)
     return null;
   if (io.readFile(join12(archive, "package.json")) !== null)
@@ -4825,7 +4838,7 @@ async function switchedOriginal(dir, io) {
   if (res.status !== 0)
     return null;
   const apps = res.stdout.split(`
-`).map((l) => l.trim()).filter(Boolean).map((p) => resolve2(p, ".."));
+`).map((l) => l.trim()).filter(Boolean).map((p) => resolve3(p, ".."));
   return apps.length === 1 ? apps[0] : null;
 }
 async function filesCommand(folder, io, args = []) {
