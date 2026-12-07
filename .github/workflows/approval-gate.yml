@@ -1,0 +1,94 @@
+name: approval-gate
+
+# Who may approve a pull request into main (the reviewer flow). A bot's pull request (any GitHub
+# App's bot user, "<slug>[bot]": every authoring bot has an App of its own) needs the reviewer App's
+# approval of its current head. A person's needs another person's approval of its current head. No
+# other bot's approval ever counts, an author's never does, and an approval of an older head doesn't
+# either. Every pull request names its Linear issue (DKO-123, say) in its title, body or branch.
+#
+# Nothing here names an org: the reviewer App's slug is the org (or repo) variable REVIEWER_APP_SLUG
+# (tracer-dkod, say), and the Linear team keys are ISSUE_KEYS (comma-separated, DKO, say). Without
+# REVIEWER_APP_SLUG no bot pull request can pass.
+#
+# It runs on a new head (synchronize) as well as on every review, so a push or a dismissed review
+# fails it again; it reads the pull request and its reviews from GitHub, never the event's copy.
+# Changing this file needs a code owner's review (CODEOWNERS covers .github/**).
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: approval-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  approval-gate:
+    if: github.event.pull_request.base.ref == 'main'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Approved by the right reviewer, with a Linear issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          REVIEWER: ${{ vars.REVIEWER_APP_SLUG }}
+          ISSUE_KEYS: ${{ vars.ISSUE_KEYS }}
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/$REPO/pulls/$PR")
+          head=$(jq -r .head.sha <<<"$pr")
+          author=$(jq -r '.user.login | ascii_downcase' <<<"$pr")
+          bot=$(jq -r 'if .user.type == "Bot" or (.user.login | endswith("[bot]")) then "yes" else "no" end' <<<"$pr")
+          slug=$(tr -d '[:space:]' <<<"${REVIEWER:-}" | tr '[:upper:]' '[:lower:]')
+          reviewer=${slug:+${slug}[bot]}
+          fail=0
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          keys=$(tr -d '[:space:]' <<<"${ISSUE_KEYS:-}" | tr ',' '|')
+          keys=${keys:-[A-Z][A-Z0-9]+}
+          if jq -r '[.title, (.body // ""), .head.ref] | join("\n")' <<<"$pr" | grep -qE "(^|[^A-Za-z0-9])($keys)-[0-9]+([^0-9]|$)"; then
+            say "Linear issue: named."
+          else
+            echo "::error::Name the Linear issue (${ISSUE_KEYS:-KEY}-123) in the title, body or branch."
+            say "Linear issue: missing."
+            fail=1
+          fi
+
+          # Each reviewer's latest review that approves, asks for changes or was dismissed (as GitHub
+          # counts them), and of those the approvals of the current head.
+          approvals=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s --arg head "$head" '
+            [add[] | select(.user != null and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
+            | group_by(.user.login | ascii_downcase) | map(max_by(.id))
+            | map(select(.state == "APPROVED" and .commit_id == $head)
+              | {login: (.user.login | ascii_downcase), bot: (.user.type == "Bot" or (.user.login | endswith("[bot]")))})')
+
+          if [ "$bot" = yes ]; then
+            if [ -z "$reviewer" ]; then
+              echo "::error::A bot's pull request needs the reviewer App, and REVIEWER_APP_SLUG isn't set."
+              fail=1
+            elif [ "$author" = "$reviewer" ]; then
+              echo "::error::The reviewer App opened this pull request, so its own approval can't count."
+              fail=1
+            elif jq -e --arg r "$reviewer" 'any(.[]; .login == $r)' <<<"$approvals" >/dev/null; then
+              say "Bot author $author: approved by $reviewer at $head."
+            else
+              echo "::error::A bot's pull request needs $reviewer's approval of its head ($head)."
+              say "Bot author $author: no approval by $reviewer at $head."
+              fail=1
+            fi
+          elif jq -e --arg a "$author" 'any(.[]; (.bot | not) and .login != $a)' <<<"$approvals" >/dev/null; then
+            say "Author $author: approved by another person at $head."
+          else
+            echo "::error::A person's pull request needs another person's approval of its head ($head). A bot's approval doesn't count."
+            say "Author $author: no approval by another person at $head."
+            fail=1
+          fi
+          exit "$fail"
