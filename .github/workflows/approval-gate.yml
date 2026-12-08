@@ -2,9 +2,10 @@ name: approval-gate
 
 # Who may approve a pull request into main (the reviewer flow). A bot's pull request (any GitHub
 # App's bot user, "<slug>[bot]": every authoring bot has an App of its own) needs the reviewer App's
-# approval of its current head. A person's needs another person's approval of its current head. No
-# other bot's approval ever counts, an author's never does, and an approval of an older head doesn't
-# either. Every pull request names its Linear issue (DKO-123, say) in its title, body or branch.
+# approval of its current head. A person's needs another person's or the reviewer App's approval of
+# its current head. No other bot's approval ever counts, an author's never does, and an approval
+# of an older head doesn't either. Every pull request names its Linear issue (DKO-123, say) in its title, body or branch,
+# except Dependabot's (author exactly dependabot[bot]), which still needs the review.
 #
 # Nothing here names an org: the reviewer App's slug is the org (or repo) variable REVIEWER_APP_SLUG
 # (tracer-dkod, say), and the Linear team keys are ISSUE_KEYS (comma-separated, DKO, say). Without
@@ -54,10 +55,13 @@ jobs:
 
           keys=$(tr -d '[:space:]' <<<"${ISSUE_KEYS:-}" | tr ',' '|')
           keys=${keys:-[A-Z][A-Z0-9]+}
-          if jq -r '[.title, (.body // ""), .head.ref] | join("\n")' <<<"$pr" | grep -qE "(^|[^A-Za-z0-9])($keys)-[0-9]+([^0-9]|$)"; then
+          first=$(tr -d '[:space:]' <<<"${ISSUE_KEYS:-}" | cut -d, -f1)
+          if jq -e '.user.login == "dependabot[bot]"' <<<"$pr" >/dev/null; then
+            say "Linear issue: not needed for dependabot[bot]."
+          elif jq -r '[.title, (.body // ""), .head.ref] | join("\n")' <<<"$pr" | grep -qE "(^|[^A-Za-z0-9])($keys)-[0-9]+([^0-9]|$)"; then
             say "Linear issue: named."
           else
-            echo "::error::Name the Linear issue (${ISSUE_KEYS:-KEY}-123) in the title, body or branch."
+            echo "::error::Name the Linear issue (${first:-KEY}-123) in the title, body or branch."
             say "Linear issue: missing."
             fail=1
           fi
@@ -86,8 +90,10 @@ jobs:
             fi
           elif jq -e --arg a "$author" 'any(.[]; (.bot | not) and .login != $a)' <<<"$approvals" >/dev/null; then
             say "Author $author: approved by another person at $head."
+          elif [ -n "$reviewer" ] && jq -e --arg r "$reviewer" 'any(.[]; .login == $r)' <<<"$approvals" >/dev/null; then
+            say "Author $author: approved by $reviewer at $head."
           else
-            echo "::error::A person's pull request needs another person's approval of its head ($head). A bot's approval doesn't count."
+            echo "::error::A person's pull request needs another person's or ${reviewer:-the reviewer App}'s approval of its head ($head). No other bot's approval counts."
             say "Author $author: no approval by another person at $head."
             fail=1
           fi
