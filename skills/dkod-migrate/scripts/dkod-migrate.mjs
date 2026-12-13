@@ -3107,7 +3107,7 @@ var MAX_ROUTES = 60;
 var MAX_BROWSER_PAGES = 15;
 var PARALLEL2 = 8;
 var BROWSER_SCRIPT = ".dkod-verify-browser.mjs";
-var PLAYWRIGHT_HINT = "bun add -d @playwright/test && bunx playwright install chromium";
+var PLAYWRIGHT_HINT = '(mkdir -p "$HOME/.cache/dkod-verify" && cd "$HOME/.cache/dkod-verify" && bun add playwright@1.63.0 && bun node_modules/playwright/cli.js install chromium --only-shell)';
 var SAMPLE_SOURCE = /useState\(\s*["']asking the API["']\s*\)/;
 var SAMPLE_TEXT = /^(?:asking the API|no answer: .*)$/m;
 function previousVerify(dir, io) {
@@ -3181,8 +3181,10 @@ function staticRoutes(dir, io) {
   }
   return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
 }
-function pageRoutes(routes) {
-  return routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:\/|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r)).slice(0, MAX_BROWSER_PAGES);
+function pageRoutes(routes, html = new Set, hasPackage = true) {
+  const pages = routes.filter((r) => html.has(r));
+  const candidates = hasPackage ? routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:\/|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r)) : [];
+  return [...new Set([...pages, ...candidates])].slice(0, MAX_BROWSER_PAGES);
 }
 function isSamplePage(source, renderedText) {
   if (source !== null && SAMPLE_SOURCE.test(source))
@@ -3205,22 +3207,40 @@ function browserFailures(pages) {
   }
   return out;
 }
-var BROWSER_SOURCE = `const [base, routesJson] = process.argv.slice(2);
-let pw = null;
-for (const name of ["playwright", "@playwright/test"]) {
-  try { pw = await import(name); break; } catch {}
-}
-if (pw === null || pw.chromium === undefined) { console.log(JSON.stringify({ missing: "playwright" })); process.exit(0); }
+var BROWSER_SOURCE = String.raw`import { homedir } from "node:os";
+import { join } from "node:path";
+const [base, routesJson] = process.argv.slice(2);
 let browser;
-try { browser = await pw.chromium.launch(); } catch (e) { console.log(JSON.stringify({ missing: "chromium", why: String(e && e.message || e).slice(0, 300) })); process.exit(0); }
+let missing = "playwright";
+for (const name of ["playwright", "@playwright/test", join(homedir(), ".cache/dkod-verify/node_modules/playwright/index.mjs")]) {
+  try {
+    const pw = await import(name);
+    missing = "chromium";
+    browser = await pw.chromium.launch();
+    break;
+  } catch {}
+}
+if (!browser) { console.log(JSON.stringify({ missing })); process.exit(0); }
 const origin = new URL(base).origin;
 const pages = [];
 for (const route of JSON.parse(routesJson)) {
   const page = await browser.newPage();
   const errors = [];
   const calls = [];
-  page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
-  page.on("pageerror", (e) => errors.push(String(e && e.message || e)));
+  const streams = new Set();
+  const received = new Set();
+  page.on("websocket", (ws) => {
+    const url = new URL(ws.url());
+    url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+    if (url.origin !== origin) return;
+    ws.on("socketerror", () => errors.push("WebSocket failed: " + url.pathname));
+    if (!url.pathname.endsWith("/_stcore/stream")) return;
+    streams.add(url.pathname);
+    ws.on("framereceived", () => received.add(url.pathname));
+  });
+  const report = (msg) => errors.push(/websocket|wss?:\/\//i.test(msg) ? "WebSocket error" : msg);
+  page.on("console", (m) => { if (m.type() === "error") report(m.text()); });
+  page.on("pageerror", (e) => report(String(e && e.message || e)));
   page.on("response", (r) => {
     const t = r.request().resourceType();
     if ((t === "fetch" || t === "xhr") && r.status() >= 400 && new URL(r.url()).origin === origin) calls.push({ url: new URL(r.url()).pathname, status: r.status() });
@@ -3229,7 +3249,18 @@ for (const route of JSON.parse(routesJson)) {
   try {
     const res = await page.goto(base + route, { waitUntil: "networkidle", timeout: 30000 });
     status = res ? res.status() : null;
-  } catch (e) { errors.push("load: " + String(e && e.message || e)); }
+    if (res) {
+      const shell = /<title>\s*Streamlit\s*<\/title>|Copyright \(c\) Streamlit Inc\./i.test(await res.text());
+      const stream = new URL("./_stcore/stream", res.url()).pathname;
+      if (shell || streams.has(stream) || await page.locator('[data-testid="stApp"]').count()) {
+        const deadline = Date.now() + 10000;
+        const content = page.locator('[data-testid="stElementContainer"]:visible:not(:has([data-testid="stSpinner"], [data-testid="stSkeleton"], [data-testid="stException"]))');
+        while (Date.now() < deadline && (!received.has(stream) || !(await content.count()))) await page.waitForTimeout(100);
+        if (!received.has(stream)) errors.push("Streamlit received no app stream frame");
+        if (!(await content.count())) errors.push("Streamlit rendered no app content");
+      }
+    }
+  } catch (e) { report("load: " + String(e && e.message || e)); }
   let text = "";
   try { text = (await page.evaluate(() => document.body ? document.body.innerText : "")).slice(0, 2000); } catch {}
   pages.push({ route, status, errors, calls, text });
@@ -3267,8 +3298,8 @@ async function verifyApp(folder, io, args = []) {
   const dir = folder === "" ? io.cwd : folder;
   const original = flagValue(args, "--original") ?? originalOf(io.readFile(join6(dir, ".dkod/migration.json"))) ?? dir;
   const previous = previousVerify(dir, io);
-  const extrasOriginal = discoverBunExtras(original, io);
-  const extrasDir = original === dir ? { websocket: [], cron: [], branchesOnPath: false } : discoverBunExtras(dir, io);
+  const extrasOriginal = discoverRouteExtras(original, io);
+  const extrasDir = original === dir ? { websocket: [], cron: [], branchesOnPath: false } : discoverRouteExtras(dir, io);
   const extras = { websocket: [...new Set([...extrasOriginal.websocket, ...extrasDir.websocket])].sort(), cron: [...new Set([...extrasOriginal.cron, ...extrasDir.cron])].sort(), branchesOnPath: extrasOriginal.branchesOnPath || extrasDir.branchesOnPath };
   const routes = [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...original === dir ? [] : verifyRoutes(discoverRoutes(dir, io)), ...staticRoutes(dir, io), ...staticRoutes(original, io), ...previous.routes])].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
   const record = { ok: false, routes, websocket: [...new Set([...extras.websocket, ...previous.websocket])].sort(), cron: [...new Set([...extras.cron, ...previous.cron])].sort(), results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
@@ -3318,10 +3349,11 @@ async function verifyApp(folder, io, args = []) {
     record.source_url = source === "" ? null : source;
     io.print(source === "" ? "no original: strict rule" : `compared with the original at ${source}`);
     io.print("only GET routes are checked");
+    const html = new Set;
     const check = async (paths, compare) => {
       for (let i = 0;i < paths.length; i += PARALLEL2) {
         await Promise.all(paths.slice(i, i + PARALLEL2).map(async (p) => {
-          const [a, live] = await Promise.all([probe(app.base, p, io), compare && baseline === null && source !== "" ? probe(source, p, io) : Promise.resolve(null)]);
+          const [a, live] = await Promise.all([probe(app.base, p, io, () => html.add(p)), compare && baseline === null && source !== "" ? probe(source, p, io) : Promise.resolve(null)]);
           const original = compare ? baseline?.routes[p] ?? live ?? undefined : undefined;
           record.results.push({ route: p, status: a === null ? null : a.status, final_path: a === null ? null : a.final_path, original: original ?? null });
           const why = routeVerdict(p, a, original, dkRoutes, source);
@@ -3358,12 +3390,12 @@ async function verifyApp(folder, io, args = []) {
     await check(assets, false);
     if (app.exited())
       record.failures.push({ route: "/", why: `the app stopped while it was checked. ${app.lastLine()}`.trim() });
-    if (io.readFile(join6(dir, "package.json")) === null) {
-      record.browserSkipped = "no package.json in the dk- folder, so no Playwright: the routes were checked over HTTP only";
+    const browse = pageRoutes(routes, html, io.readFile(join6(dir, "package.json")) !== null);
+    if (browse.length === 0) {
+      record.browserSkipped = "no HTML pages to open: checked the routes over HTTP only";
       record.ok = record.failures.length === 0;
       return finish2(dir, record, io);
     }
-    const browse = pageRoutes(routes);
     const script = join6(dir, BROWSER_SCRIPT);
     io.writeFile(script, BROWSER_SOURCE);
     try {
@@ -3376,10 +3408,10 @@ async function verifyApp(folder, io, args = []) {
       } catch {
         parsed = {};
       }
-      if (parsed.missing !== undefined) {
-        record.failures.push({ route: "/", why: `no headless ${parsed.missing} to open the pages. Add it in the dk- folder: ${PLAYWRIGHT_HINT}` });
-      } else if (!Array.isArray(parsed.pages)) {
-        record.failures.push({ route: "/", why: `the browser check did not finish: ${(res.stderr || last).trim().slice(0, 300)}` });
+      if (parsed?.missing !== undefined) {
+        record.failures.push({ route: "/", why: `no headless ${parsed.missing} to open the pages. Install it outside the app: ${PLAYWRIGHT_HINT}` });
+      } else if (res.status !== 0 || !Array.isArray(parsed?.pages) || parsed.pages.length !== browse.length || parsed.pages.some((p, i) => p?.route !== browse[i])) {
+        record.failures.push({ route: "/", why: "the browser check did not finish every requested page" });
       } else {
         record.browserPages = parsed.pages.length;
         record.failures.push(...browserFailures(parsed.pages));
@@ -3416,7 +3448,7 @@ async function once(url, io) {
   }
   return null;
 }
-async function probe(base, path, io) {
+async function probe(base, path, io, onHtml) {
   let url = new URL(path, base);
   const origin = new URL(base).origin;
   const seen = new Set;
@@ -3431,8 +3463,11 @@ async function probe(base, path, io) {
       return;
     });
     const location = res.headers.get("location");
-    if (res.status < 300 || res.status >= 400 || location === null)
+    if (res.status < 300 || res.status >= 400 || location === null) {
+      if (res.ok && /^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i.test(res.headers.get("content-type") ?? ""))
+        onHtml?.();
       return { status: res.status, final_path: pathOf(url) };
+    }
     const next = new URL(location, url);
     if (next.origin !== origin)
       return { status: res.status, final_path: `${next.host}${pathOf(next)}` };
@@ -6799,7 +6834,7 @@ function sourceRoutes(files, io, original) {
     if (fn !== null)
       add(`/.netlify/functions/${fn[1]}`, "ANY");
     if (PY.test(f)) {
-      for (const m of text.matchAll(/@[A-Za-z_][\w.]*\.(get|post|put|patch|delete|route|api_route|websocket)\(\s*(["'])(\/[^"']*)\2/g))
+      for (const m of text.matchAll(/@[A-Za-z_][\w.]*\.(get|post|put|patch|delete|route|api_route)\(\s*(["'])(\/[^"']*)\2/g))
         add(m[3], m[1]);
       continue;
     }
@@ -6846,16 +6881,21 @@ function discoverRoutes(original, io) {
     return seen.has(key) ? false : (seen.add(key), true);
   });
 }
-function discoverBunExtras(original, io) {
+function discoverRouteExtras(original, io) {
   const websocket = new Set;
   const cron = new Set;
   let branchesOnPath = false;
   for (const f of io.walk(original, SKIP5)) {
-    if (IS_TEST.test(f) || !CODE4.test(f))
+    if (IS_TEST.test(f) || !CODE4.test(f) && !PY.test(f))
       continue;
     const text = io.readFile(join15(original, f));
     if (text === null)
       continue;
+    if (PY.test(f)) {
+      for (const m of text.matchAll(/@[A-Za-z_][\w.]*\.websocket\(\s*(["'])(\/[^"']*)\1/g))
+        websocket.add(m[2]);
+      continue;
+    }
     if (/\bpathname\s*(?:==|===|!=|!==)/.test(text) || /(?:==|===|!=|!==)\s*(?:[\w$.]*\.)?pathname\b/.test(text))
       branchesOnPath = true;
     if (/\bpathname\b[^;\n]{0,40}?\.(?:startsWith|includes|match|endsWith)\s*\(/.test(text))
