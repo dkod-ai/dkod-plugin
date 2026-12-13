@@ -2548,10 +2548,10 @@ async function getBody(base, path, io) {
     return null;
   }
 }
-async function get(base, path, io) {
+async function get(base, path, io, redirect) {
   const f = io.fetch ?? globalThis.fetch;
   try {
-    const res = await f(`${base}${path}`, { signal: AbortSignal.timeout(15000) });
+    const res = await f(`${base}${path}`, { redirect, signal: AbortSignal.timeout(15000) });
     const type = res.headers.get("content-type") ?? "";
     if (type.includes("text/html"))
       return { status: res.status, html: await res.text(), type };
@@ -2695,20 +2695,21 @@ async function startApp(dir, io, start) {
     pid,
     exited: () => exited,
     lastLine,
-    async waitUp() {
+    async waitUp(page) {
+      const path = page ?? "/";
       if (pid === undefined)
         return { ok: false, why: `${start.label} did not start.` };
       const until = Date.now() + START_WAIT_MS;
       let last = null;
       while (Date.now() < until && !exited) {
-        const a = await get(base, "/", io);
+        const a = await get(base, path, io, page === undefined ? undefined : "manual");
         if (a !== null && answered(a))
           return { ok: true, home: a };
         if (a !== null)
           last = a;
         await sleep(300);
       }
-      const said = last === null ? "did not answer" : `answered ${String(last.status)} at /`;
+      const said = last === null ? "did not answer" : `answered ${String(last.status)} at ${path}`;
       return { ok: false, why: `The app ${said} on ${base} within ${String(START_WAIT_MS / 1000)} seconds${exited ? " (it stopped)" : ""}. ${lastLine()}`.trim() };
     },
     async stop() {
@@ -3209,7 +3210,7 @@ function browserFailures(pages) {
 }
 var BROWSER_SOURCE = String.raw`import { homedir } from "node:os";
 import { join } from "node:path";
-const [base, routesJson] = process.argv.slice(2);
+const [base, routesJson, mode] = process.argv.slice(2);
 let browser;
 let missing = "playwright";
 for (const name of ["playwright", "@playwright/test", join(homedir(), ".cache/dkod-verify/node_modules/playwright/index.mjs")]) {
@@ -3250,6 +3251,9 @@ for (const route of JSON.parse(routesJson)) {
     const res = await page.goto(base + route, { waitUntil: "networkidle", timeout: 30000 });
     status = res ? res.status() : null;
     if (res) {
+      if (mode === "web" && (new URL(res.url()).origin !== origin || !res.ok() || !/^(?:text\/html|application\/xhtml\+xml)\s*(?:;|$)/i.test(res.headers()["content-type"] ?? ""))) {
+        errors.push("the browser did not receive same-origin HTML");
+      }
       const shell = /<title>\s*Streamlit\s*<\/title>|Copyright \(c\) Streamlit Inc\./i.test(await res.text());
       const stream = new URL("./_stcore/stream", res.url()).pathname;
       if (shell || streams.has(stream) || await page.locator('[data-testid="stApp"]').count()) {
@@ -3259,10 +3263,12 @@ for (const route of JSON.parse(routesJson)) {
         if (!received.has(stream)) errors.push("Streamlit received no app stream frame");
         if (!(await content.count())) errors.push("Streamlit rendered no app content");
       }
+      if (await page.locator('[data-testid="stException"]:visible').count()) errors.push("visible Streamlit exception");
+      if (mode === "web" && new URL(page.url()).origin !== origin) errors.push("the browser left the local app");
     }
   } catch (e) { report("load: " + String(e && e.message || e)); }
   let text = "";
-  try { text = (await page.evaluate(() => document.body ? document.body.innerText : "")).slice(0, 2000); } catch {}
+  try { text = (await page.evaluate(() => document.body?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ? document.body.innerText : "")).slice(0, 2000); } catch {}
   pages.push({ route, status, errors, calls, text });
   await page.close();
 }
@@ -3288,14 +3294,80 @@ function routeVerdict(route, dk, original, dkRoutes, source) {
     return `answered ${String(dk.status)}, and the original answers ${String(original.status)} too (captured from ${source}): a server error is never a pass`;
   return null;
 }
+async function checkBrowser(dir, base, browse, record, io) {
+  const script = join6(dir, BROWSER_SCRIPT);
+  io.writeFile(script, BROWSER_SOURCE);
+  try {
+    const res = await io.run("bun", [BROWSER_SCRIPT, base, JSON.stringify(browse), record.mode ?? ""], {}, dir);
+    const last = res.stdout.trim().split(`
+`).pop() ?? "";
+    let parsed = {};
+    try {
+      parsed = JSON.parse(last);
+    } catch {
+      parsed = {};
+    }
+    if (parsed?.missing !== undefined) {
+      record.failures.push({ route: browse[0], why: `no headless ${parsed.missing} to open the pages. Install it outside the app: ${PLAYWRIGHT_HINT}` });
+    } else if (res.status !== 0 || !Array.isArray(parsed?.pages) || parsed.pages.length !== browse.length || parsed.pages.some((p, i) => p?.route !== browse[i])) {
+      record.failures.push({ route: browse[0], why: "the browser check did not finish every requested page" });
+    } else {
+      record.browserPages = parsed.pages.length;
+      record.failures.push(...browserFailures(parsed.pages));
+    }
+  } finally {
+    io.rm(script, { force: true });
+  }
+}
 function finish2(dir, record, io) {
-  io.writeFile(join6(dir, VERIFY_FILE), `${JSON.stringify(record, null, 2)}
+  const file = join6(dir, record.mode === "web" ? ".dkod/web-verify.json" : VERIFY_FILE);
+  io.writeFile(file, `${JSON.stringify(record, null, 2)}
 `);
-  io.print(JSON.stringify({ file: join6(dir, VERIFY_FILE), ...record }));
+  io.print(JSON.stringify({ file, ...record }));
   return record.ok ? 0 : 1;
+}
+async function verifyWeb(dir, io, args) {
+  const record = { mode: "web", ok: false, routes: [], websocket: [], cron: [], results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
+  const pages = args.filter((arg) => arg === "--page" || arg.startsWith("--page="));
+  const route = pages.length === 0 ? "/" : flagValue(args, "--page");
+  if (!args.includes("--web") || pages.length > 1 || !route || !/^\/(?!\/)[^\\?#\s]*$/.test(route) || new URL(route, "http://localhost").pathname !== route) {
+    record.failures.push({ route: "", why: "Use --web with one local --page path, such as /dashboard, without a query or fragment." });
+    return finish2(dir, record, io);
+  }
+  record.routes.push(route);
+  const start = startCommand(dir, io, flagValue(args, "--start"));
+  if (start === null) {
+    record.failures.push({ route, why: NO_START });
+    return finish2(dir, record, io);
+  }
+  const app = await startApp(dir, io, start);
+  try {
+    const up = await app.waitUp(route);
+    if (!up.ok) {
+      record.failures.push({ route, why: up.why });
+      return finish2(dir, record, io);
+    }
+    let html = false;
+    const answer = await probe(app.base, route, io, () => {
+      html = true;
+    });
+    record.results.push({ route, status: answer?.status ?? null, final_path: answer?.final_path ?? null });
+    if (!html)
+      record.failures.push({ route, why: "the declared page must return same-origin HTML with a 2xx status" });
+    else
+      await checkBrowser(dir, app.base, record.routes, record, io);
+    if (app.exited())
+      record.failures.push({ route, why: "the app stopped while it was checked" });
+  } finally {
+    await app.stop();
+  }
+  record.ok = record.failures.length === 0 && record.browserPages === 1;
+  return finish2(dir, record, io);
 }
 async function verifyApp(folder, io, args = []) {
   const dir = folder === "" ? io.cwd : folder;
+  if (args.some((arg) => arg === "--web" || arg === "--page" || arg.startsWith("--page=")))
+    return verifyWeb(dir, io, args);
   const original = flagValue(args, "--original") ?? originalOf(io.readFile(join6(dir, ".dkod/migration.json"))) ?? dir;
   const previous = previousVerify(dir, io);
   const extrasOriginal = discoverRouteExtras(original, io);
@@ -3396,29 +3468,7 @@ async function verifyApp(folder, io, args = []) {
       record.ok = record.failures.length === 0;
       return finish2(dir, record, io);
     }
-    const script = join6(dir, BROWSER_SCRIPT);
-    io.writeFile(script, BROWSER_SOURCE);
-    try {
-      const res = await io.run("bun", [BROWSER_SCRIPT, app.base, JSON.stringify(browse)], {}, dir);
-      const last = res.stdout.trim().split(`
-`).pop() ?? "";
-      let parsed = {};
-      try {
-        parsed = JSON.parse(last);
-      } catch {
-        parsed = {};
-      }
-      if (parsed?.missing !== undefined) {
-        record.failures.push({ route: "/", why: `no headless ${parsed.missing} to open the pages. Install it outside the app: ${PLAYWRIGHT_HINT}` });
-      } else if (res.status !== 0 || !Array.isArray(parsed?.pages) || parsed.pages.length !== browse.length || parsed.pages.some((p, i) => p?.route !== browse[i])) {
-        record.failures.push({ route: "/", why: "the browser check did not finish every requested page" });
-      } else {
-        record.browserPages = parsed.pages.length;
-        record.failures.push(...browserFailures(parsed.pages));
-      }
-    } finally {
-      io.rm(script, { force: true });
-    }
+    await checkBrowser(dir, app.base, browse, record, io);
   } finally {
     await app.stop();
   }
@@ -5569,6 +5619,7 @@ var USAGE = [
   "  node dkod-migrate.mjs install-files <the dk- app's folder>",
   `  node dkod-migrate.mjs memory <the dk- app's folder> [--seconds N] [--start "<command>"]`,
   `  node dkod-migrate.mjs verify <the dk- app's folder> [--original <folder>] [--start "<command>"]`,
+  '  node dkod-migrate.mjs verify <app folder> --web [--page /dashboard] [--start "<command>"]',
   "  node dkod-migrate.mjs preflight <the dk- app's folder> [--rules <file.json>]"
 ].join(`
 `);
