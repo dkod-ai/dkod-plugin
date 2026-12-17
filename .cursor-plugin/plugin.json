@@ -1,7 +1,7 @@
 {
   "name": "dkod",
   "displayName": "DKOD",
-  "version": "0.17.264",
+  "version": "0.17.265",
   "description": "Build and deploy apps through your company's DKOD: policy, templates, Deploy questions and Deliver.",
   "author": {
     "name": "DKOD"
