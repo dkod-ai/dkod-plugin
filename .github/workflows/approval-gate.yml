@@ -11,11 +11,18 @@ name: approval-gate
 # (tracer-dkod, say), and the Linear team keys are ISSUE_KEYS (comma-separated, DKO, say). Without
 # REVIEWER_APP_SLUG no bot pull request can pass.
 #
+# A DKOD developer's agent (an id in the variable DEVELOPER_IDS, as in dkod-ai/kodbot) can ask for a
+# review of the exact head it reviewed: <!-- agent-approve SHA --> on its own line in the body of a
+# ready, same-repo pull request. The agent-review job then approves as github-actions[bot]. That
+# approval never counts for a bot's pull request, or on PROTECTED_PATHS. Without DEVELOPER_IDS the
+# line does nothing. pull_request_target runs main's copy of this file, so a pull request can't edit
+# the job that approves it; no job here checks out or runs its code.
+#
 # It runs on a new head (synchronize) as well as on every review, so a push or a dismissed review
 # fails it again; it reads the pull request and its reviews from GitHub, never the event's copy.
 # Changing this file needs a code owner's review (CODEOWNERS covers .github/**).
 on:
-  pull_request:
+  pull_request_target:
     branches: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review]
   pull_request_review:
@@ -31,10 +38,11 @@ concurrency:
 
 jobs:
   approval-gate:
-    if: github.event.pull_request.base.ref == 'main'
+    needs: agent-review
+    if: ${{ !cancelled() && github.event.pull_request.base.ref == 'main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    steps:
+    steps: &review_steps
       - name: Approved by the right reviewer, with a Linear issue
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,6 +50,21 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REVIEWER: ${{ vars.REVIEWER_APP_SLUG }}
           ISSUE_KEYS: ${{ vars.ISSUE_KEYS }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DEVELOPER_IDS: ${{ vars.DEVELOPER_IDS || '[]' }}
+          # Globs the agent line can't approve: what the plugin runs or tells an agent.
+          PROTECTED_PATHS: |
+            .github/*
+            .claude-plugin/*
+            .cursor-plugin/*
+            .mcp.json
+            dk
+            dk-version
+            install.sh
+            install.ps1
+            hooks/*
+            rules/*
+            skills/*
         run: |
           set -euo pipefail
           pr=$(gh api "repos/$REPO/pulls/$PR")
@@ -67,12 +90,66 @@ jobs:
           fi
 
           # Each reviewer's latest review that approves, asks for changes or was dismissed (as GitHub
-          # counts them), and of those the approvals of the current head.
-          approvals=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s --arg head "$head" '
+          # counts them), and of those the approvals of the current head. GitHub can list an older review
+          # against the current head (dkod-ai/kodbot#2095), so one from before the head existed doesn't
+          # count, and without the head's date none does.
+          head_date=$(gh api "repos/$REPO/commits/$head" --jq .commit.committer.date)
+          if [ -z "$head_date" ] || [ "$head_date" = null ]; then
+            echo "::error::Could not read the date of head $head, so no approval can count."
+            exit 1
+          fi
+          approvals=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s --arg head "$head" --arg date "$head_date" '
             [add[] | select(.user != null and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
             | group_by(.user.login | ascii_downcase) | map(max_by(.id))
-            | map(select(.state == "APPROVED" and .commit_id == $head)
+            | map(select(.state == "APPROVED" and .commit_id == $head and .submitted_at >= $date)
               | {login: (.user.login | ascii_downcase), bot: (.user.type == "Bot" or (.user.login | endswith("[bot]")))})')
+
+          # Whether the author's agent asked for a review of this very head, on no protected path.
+          requested=no
+          line="<!-- agent-approve $head -->"
+          if [ "$head" = "$HEAD_SHA" ] && jq -e --arg line "$line" --argjson ids "$DEVELOPER_IDS" '
+            .user.id as $id | .user.type == "User" and any($ids[]; . == $id)
+            and .state == "open" and .draft == false and .base.ref == "main" and .head.repo.full_name == env.REPO
+            and any((.body // "") | split("\n")[]; rtrimstr("\r") == $line)' <<<"$pr" >/dev/null; then
+            permission=$(gh api "repos/$REPO/collaborators/$author/permission" --jq .permission)
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" | jq -s 'add // []')
+            if [ "$(jq length <<<"$files")" != "$(jq .changed_files <<<"$pr")" ]; then
+              echo "::error::GitHub did not list every changed file, so the agent line can't count."
+              exit 1
+            fi
+            paths=$(jq -r '.[] | .filename, .previous_filename // empty' <<<"$files")
+            protected=
+            while IFS= read -r path; do
+              while IFS= read -r pattern; do
+                # shellcheck disable=SC2254 # the pattern is a glob
+                case "$path" in $pattern) protected=$path ;; esac
+              done <<<"${PROTECTED_PATHS%$'\n'}"
+            done <<<"$paths"
+            if [ "$permission" != write ] && [ "$permission" != admin ]; then
+              say "Agent line: $author has no write access."
+            elif [ -n "$protected" ]; then
+              say "Agent line: not enough for $protected, which needs another person's or the reviewer App's approval."
+            else
+              requested=yes
+            fi
+          fi
+          by_actions=$(jq 'any(.[]; .login == "github-actions[bot]")' <<<"$approvals")
+
+          if [ "${REQUEST_APPROVAL:-}" = yes ]; then
+            if [ "$requested" = yes ] && [ "$by_actions" = false ]; then
+              # Read it again: the author may have pushed, removed the line or gone back to draft since.
+              now=$(gh api "repos/$REPO/pulls/$PR")
+              asked='[.head.sha, .body, .state, .draft, .base.ref]'
+              if [ "$(jq -c "$asked" <<<"$now")" != "$(jq -c "$asked" <<<"$pr")" ]; then
+                echo "::error::The pull request changed while the job read it, so $head gets no approval from this run."
+                exit 1
+              fi
+              gh api -X POST "repos/$REPO/pulls/$PR/reviews" -f event=APPROVE -f commit_id="$head" \
+                -f body="Automated approval requested by @$author for $head. Required checks still apply." >/dev/null
+              say "Approved $head for $author."
+            fi
+            exit 0
+          fi
 
           if [ "$bot" = yes ]; then
             if [ -z "$reviewer" ]; then
@@ -92,9 +169,27 @@ jobs:
             say "Author $author: approved by another person at $head."
           elif [ -n "$reviewer" ] && jq -e --arg r "$reviewer" 'any(.[]; .login == $r)' <<<"$approvals" >/dev/null; then
             say "Author $author: approved by $reviewer at $head."
+          elif [ "$requested" = yes ] && [ "$by_actions" = true ]; then
+            say "Author $author: approved at the request of the author's agent at $head."
           else
             echo "::error::A person's pull request needs another person's or ${reviewer:-the reviewer App}'s approval of its head ($head). No other bot's approval counts."
             say "Author $author: no approval by another person at $head."
             fail=1
           fi
           exit "$fail"
+
+  agent-review:
+    if: >-
+      github.event_name == 'pull_request_target' && github.event.pull_request.user.type == 'User' &&
+      github.actor_id == github.event.pull_request.user.id &&
+      contains(fromJSON(vars.DEVELOPER_IDS || '[]'), github.event.pull_request.user.id) &&
+      github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.body, format('<!-- agent-approve {0} -->', github.event.pull_request.head.sha))
+    permissions:
+      contents: read
+      pull-requests: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      REQUEST_APPROVAL: "yes"
+    steps: *review_steps
