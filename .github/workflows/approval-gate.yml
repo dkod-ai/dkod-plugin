@@ -90,11 +90,18 @@ jobs:
           fi
 
           # Each reviewer's latest review that approves, asks for changes or was dismissed (as GitHub
-          # counts them), and of those the approvals of the current head.
-          approvals=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s --arg head "$head" '
+          # counts them), and of those the approvals of the current head. GitHub can list an older review
+          # against the current head (dkod-ai/kodbot#2095), so one from before the head existed doesn't
+          # count, and without the head's date none does.
+          head_date=$(gh api "repos/$REPO/commits/$head" --jq .commit.committer.date)
+          if [ -z "$head_date" ] || [ "$head_date" = null ]; then
+            echo "::error::Could not read the date of head $head, so no approval can count."
+            exit 1
+          fi
+          approvals=$(gh api --paginate "repos/$REPO/pulls/$PR/reviews?per_page=100" | jq -s --arg head "$head" --arg date "$head_date" '
             [add[] | select(.user != null and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
             | group_by(.user.login | ascii_downcase) | map(max_by(.id))
-            | map(select(.state == "APPROVED" and .commit_id == $head)
+            | map(select(.state == "APPROVED" and .commit_id == $head and .submitted_at >= $date)
               | {login: (.user.login | ascii_downcase), bot: (.user.type == "Bot" or (.user.login | endswith("[bot]")))})')
 
           # Whether the author's agent asked for a review of this very head, on no protected path.
@@ -102,7 +109,7 @@ jobs:
           line="<!-- agent-approve $head -->"
           if [ "$head" = "$HEAD_SHA" ] && jq -e --arg line "$line" --argjson ids "$DEVELOPER_IDS" '
             .user.id as $id | .user.type == "User" and any($ids[]; . == $id)
-            and .state == "open" and .draft == false and .head.repo.full_name == env.REPO
+            and .state == "open" and .draft == false and .base.ref == "main" and .head.repo.full_name == env.REPO
             and any((.body // "") | split("\n")[]; rtrimstr("\r") == $line)' <<<"$pr" >/dev/null; then
             permission=$(gh api "repos/$REPO/collaborators/$author/permission" --jq .permission)
             files=$(gh api --paginate "repos/$REPO/pulls/$PR/files?per_page=100" | jq -s 'add // []')
@@ -130,8 +137,11 @@ jobs:
 
           if [ "${REQUEST_APPROVAL:-}" = yes ]; then
             if [ "$requested" = yes ] && [ "$by_actions" = false ]; then
-              if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)" != "$head" ]; then
-                echo "::error::The head moved past $head, so it gets no approval."
+              # Read it again: the author may have pushed, removed the line or gone back to draft since.
+              now=$(gh api "repos/$REPO/pulls/$PR")
+              asked='[.head.sha, .body, .state, .draft, .base.ref]'
+              if [ "$(jq -c "$asked" <<<"$now")" != "$(jq -c "$asked" <<<"$pr")" ]; then
+                echo "::error::The pull request changed while the job read it, so $head gets no approval from this run."
                 exit 1
               fi
               gh api -X POST "repos/$REPO/pulls/$PR/reviews" -f event=APPROVE -f commit_id="$head" \
