@@ -4121,6 +4121,7 @@ function policyRefusal(f) {
   return {
     rule: "policy",
     check: f.check,
+    policyRule: f.rule,
     message: `${f.rule}: ${where}${f.message}. Change the code so it follows the rule.`,
     ...f.line !== null ? { line: f.line } : {},
     ...CATALOG[f.check].byName === true && f.line === null ? { wholeFile: true } : {}
@@ -4709,7 +4710,7 @@ function createGuard(initial) {
       return;
     });
   };
-  const report = (io, tool, r, action) => send(io, { kind: "action", action, decision: "blocked", rule: r.rule, repo: r.repo ?? null, tool });
+  const report = (io, tool, r, action) => send(io, { kind: "action", action, decision: "blocked", rule: r.rule, ...r.policyRule ? { policyRule: r.policyRule } : {}, repo: r.repo ?? null, tool });
   const allowed = (io, tool, j) => {
     if (j.org)
       send(io, { kind: "action", action: j.action, decision: "allowed", rule: null, repo: j.repo, tool });
