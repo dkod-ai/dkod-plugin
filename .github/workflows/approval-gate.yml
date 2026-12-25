@@ -81,7 +81,7 @@ jobs:
           first=$(tr -d '[:space:]' <<<"${ISSUE_KEYS:-}" | cut -d, -f1)
           if jq -e '.user.login == "dependabot[bot]"' <<<"$pr" >/dev/null; then
             say "Linear issue: not needed for dependabot[bot]."
-          elif jq -r '[.title, (.body // ""), .head.ref] | join("\n")' <<<"$pr" | grep -qE "(^|[^A-Za-z0-9])($keys)-[0-9]+([^0-9]|$)"; then
+          elif grep -qE "(^|[^A-Za-z0-9])($keys)-[0-9]+([^0-9]|$)" <<<"$(jq -r '[.title, (.body // ""), .head.ref] | join("\n")' <<<"$pr")"; then
             say "Linear issue: named."
           else
             echo "::error::Name the Linear issue (${first:-KEY}-123) in the title, body or branch."
