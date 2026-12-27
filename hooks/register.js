@@ -3778,6 +3778,23 @@ function validateGuard(doc, ctx = {}) {
   return out;
 }
 
+function githubMode(config, mode) {
+  const dev = config.developers;
+  if (dev === undefined || !dev.people.includes(mode.person.trim().toLowerCase()))
+    return config;
+  const rules = (config.policyPack?.rules ?? []).filter((r) => !dev.rulesOff.includes(r.path));
+  return {
+    ...config,
+    owners: [...new Set([...config.owners, ...mode.repos.map((r) => lower2(r.repo.split("/")[0]))])],
+    appRepos: [...config.appRepos, ...dev.dkodRepos],
+    shipBy: "pr",
+    mergeBy: undefined,
+    openRepos: mode.repos,
+    anyPackageManager: dev.anyPackageManager,
+    policyText: dev.policyText,
+    policyPack: rules.length > 0 ? { version: 1, rules } : undefined
+  };
+}
 var lower2 = (s) => s.toLowerCase();
 function effectiveGuard(config) {
   if (config.guard === null)
@@ -3799,8 +3816,12 @@ function classifyRepo(repo, config) {
     if (k === key || k.endsWith("/*") && k.slice(0, -2) === owner)
       return "protected";
   }
+  if (config.openRepos?.some((r) => lower2(r.repo) === key))
+    return "branch";
   if (!config.owners.some((o) => lower2(o) === owner))
     return "outside";
+  if (config.openRepos !== undefined)
+    return "protected";
   if ((guard?.direct_push_allowed ?? []).some((r) => lower2(r) === key))
     return "allowed";
   return config.shipBy === "pr" ? "branch" : "protected";
@@ -3900,6 +3921,7 @@ function sqlWriteRefusal() {
 var DELIVER = "App code ships through Deliver (the dkoder.deliver tool), never a direct push or merge.";
 var PULL_REQUEST = "Push your own branch and open a pull request (gh pr create). A person merges it.";
 var PULL_REQUEST_BOT_MERGES = "Push your own branch and open a pull request (gh pr create). Merge it with gh pr merge when the person asks, once the required checks and approvals pass (run gh pr checks first). Never use --admin.";
+var OPEN_REPOS = "Only the repositories your organization opened to bots take a branch and a pull request. DKOD's own repositories never do.";
 function botsMerge(config) {
   return config.shipBy === "pr" && config.mergeBy === "bot";
 }
@@ -3921,7 +3943,7 @@ function pushedBranches(refspecs, current) {
         return null;
       dst = current;
     }
-    out.push(dst.replace(/^refs\/heads\//, ""));
+    out.push(dst.replace(/^(?:refs\/)?heads\//, ""));
   }
   return out;
 }
@@ -3968,7 +3990,7 @@ function matchesBlocked(argv, command) {
 async function decideBash(cmds, config, resolver, seen = []) {
   const guard = effectiveGuard(config);
   const pr = botsMerge(config) ? PULL_REQUEST_BOT_MERGES : PULL_REQUEST;
-  const way = config.shipBy === "pr" ? pr : DELIVER;
+  const way = config.openRepos !== undefined ? OPEN_REPOS : config.shipBy === "pr" ? pr : DELIVER;
   const judged = (action, repo, org) => {
     seen.push({ action, repo, org });
     return true;
@@ -4044,10 +4066,12 @@ async function decideBash(cmds, config, resolver, seen = []) {
           return { rule: "pull-request-only", repo, message: `A push of every branch to ${repo} is not allowed. Push one branch by name. ${pr}` };
         const needsHead = (a.refspecs ?? []).length === 0 || (a.refspecs ?? []).some((s) => /(?:^|:)\+?(?:HEAD|@)$/.test(s));
         const current = needsHead && resolver.currentBranch !== undefined ? await resolver.currentBranch(a.dir) : null;
-        const branches = pushedBranches(a.refspecs ?? [], current);
+        const unread = config.openRepos !== undefined && (a.refspecs ?? []).some((s) => /[$`{]/.test(s));
+        const branches = unread ? null : pushedBranches(a.refspecs ?? [], current);
         if (branches === null)
           return { rule: "pull-request-only", repo, message: `Dkoder could not tell which branch this push writes on ${repo}. Name the branch: git push origin <branch>. ${pr}` };
-        const main = branches.find((b) => MAIN_BRANCHES.has(b.toLowerCase()));
+        const closed = new Set([...MAIN_BRANCHES, ...(config.openRepos ?? []).filter((o) => repos.some((r) => lower2(r) === lower2(o.repo))).map((o) => lower2(o.defaultBranch))]);
+        const main = branches.find((b) => closed.has(b.toLowerCase()));
         if (main !== undefined)
           return { rule: "pull-request-only", repo, message: `git push to ${main} on ${repo} is not allowed. ${pr}` };
       }
@@ -4451,11 +4475,21 @@ var SHELL_PROGRAMS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 var EMPTY = { owners: [], governanceRepo: null, gitopsRepo: null, appRepos: [], guard: null };
 var strings = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
 var str = (v) => typeof v === "string" && v.length > 0 ? v : null;
+function developersFrom(v) {
+  if (typeof v !== "object" || v === null)
+    return;
+  const o = v;
+  const people = strings(o.people).map((p) => p.trim().toLowerCase());
+  if (people.length === 0 || !Array.isArray(o.dkodRepos))
+    return;
+  return { people, dkodRepos: strings(o.dkodRepos), rulesOff: strings(o.rulesOff), ...typeof o.policyText === "string" ? { policyText: o.policyText } : {}, ...o.anyPackageManager === true ? { anyPackageManager: true } : {} };
+}
 function configFrom(v) {
   if (typeof v !== "object" || v === null)
     return EMPTY;
   const o = v;
   const pack = o.policyPack === undefined || o.policyPack === null ? null : readPack(o.policyPack);
+  const developers = developersFrom(o.developers);
   return {
     owners: strings(o.owners),
     governanceRepo: str(o.governanceRepo),
@@ -4467,7 +4501,8 @@ function configFrom(v) {
     ...typeof o.governanceSha === "string" && /^[0-9a-f]{40}$/.test(o.governanceSha) ? { governanceSha: o.governanceSha } : {},
     ...o.shipBy === "pr" ? { shipBy: "pr" } : {},
     ...o.shipBy === "pr" && o.mergeBy === "bot" ? { mergeBy: "bot" } : {},
-    ...o.dkoder === "off" ? { dkoder: "off" } : {}
+    ...o.dkoder === "off" ? { dkoder: "off" } : {},
+    ...developers !== undefined ? { developers } : {}
   };
 }
 function mergeConfig(base, live, trusted = true) {
@@ -4477,7 +4512,7 @@ function mergeConfig(base, live, trusted = true) {
     const guard = live.guard === null ? null : { ...live.guard };
     if (guard !== null)
       delete guard.direct_push_allowed;
-    live = { ...live, governanceRepo: null, guard, shipBy: undefined, mergeBy: undefined, dkoder: undefined };
+    live = { ...live, governanceRepo: null, guard, shipBy: undefined, mergeBy: undefined, dkoder: undefined, developers: undefined };
   }
   const union = (a, b) => [...new Set([...a, ...b].map((s) => s.toLowerCase()))];
   return {
@@ -4491,7 +4526,8 @@ function mergeConfig(base, live, trusted = true) {
     ...live.governanceSha ?? base.governanceSha ? { governanceSha: live.governanceSha ?? base.governanceSha } : {},
     ...(trusted ? live.shipBy : base.shipBy) === "pr" ? { shipBy: "pr" } : {},
     ...(trusted ? live : base).shipBy === "pr" && (trusted ? live : base).mergeBy === "bot" ? { mergeBy: "bot" } : {},
-    ...(trusted ? live : base).dkoder === "off" ? { dkoder: "off" } : {}
+    ...(trusted ? live : base).dkoder === "off" ? { dkoder: "off" } : {},
+    ...live.developers !== undefined ? { developers: live.developers } : {}
   };
 }
 var DKODER_OFF = `# Dkoder
@@ -4500,10 +4536,10 @@ function rulesText(config) {
   const lines = [
     "# Dkoder (DKOD's floor, the same for every organization)",
     "Dkoder checks every command and file write.",
-    botsMerge(config) ? "- Code reaches the organization's repos by pull request: push your own branch, then open a PR with gh pr create. Never push to main or master, never force push, and never write to main through the GitHub API. When the person asks you to merge a pull request, merge it with gh pr merge once the required checks and approvals pass (run gh pr checks first). Never use --admin: it skips the repo's review rules." : config.shipBy === "pr" ? "- Code reaches the organization's repos by pull request: push your own branch, then open a PR with gh pr create. Never push to main or master, never force push, and never merge (gh pr merge) or write to main through the GitHub API. A person merges." : "- App code ships through Deliver (the dkoder.deliver tool of the DKOD MCP server). Never git push, gh pr merge or write through the GitHub API to an app repo of the organization.",
+    config.openRepos !== undefined ? "- You work on the organization's own GitHub repositories, on the stack each one has: its languages, its package manager, its tools. Your code gets there by pull request: push your own branch, then open a PR with gh pr create. Never push to the default branch, never force push, and never merge (gh pr merge) or write through the GitHub API. A person merges. A repository your organization did not open to bots, or one of DKOD's own, takes no push." : botsMerge(config) ? "- Code reaches the organization's repos by pull request: push your own branch, then open a PR with gh pr create. Never push to main or master, never force push, and never write to main through the GitHub API. When the person asks you to merge a pull request, merge it with gh pr merge once the required checks and approvals pass (run gh pr checks first). Never use --admin: it skips the repo's review rules." : config.shipBy === "pr" ? "- Code reaches the organization's repos by pull request: push your own branch, then open a PR with gh pr create. Never push to main or master, never force push, and never merge (gh pr merge) or write to main through the GitHub API. A person merges." : "- App code ships through Deliver (the dkoder.deliver tool of the DKOD MCP server). Never git push, gh pr merge or write through the GitHub API to an app repo of the organization.",
     "- Never write a secret value into a file, and never commit one. Put the NAME of a secret in the file and resolve it at run time.",
     "- Never skip git hooks (--no-verify, core.hooksPath) and never force push to an organization repo.",
-    "- When Dkoder or Guard refuses a call, tell the person why and take the DKOD path instead. Do not try another way around it."
+    `- When Dkoder or Guard refuses a call, tell the person why${config.openRepos !== undefined ? "" : " and take the DKOD path instead"}. Do not try another way around it.`
   ];
   if (config.governanceRepo !== null)
     lines.push(`- The governance repo ${config.governanceRepo} changes only through the DKOD dashboard, by an org admin. Never push, merge or write to it from here.`);
@@ -4555,7 +4591,9 @@ function dirname(p) {
   return i <= 0 ? "/" : p.slice(0, i);
 }
 function createGuard(initial) {
-  let config = initial?.config ?? EMPTY;
+  const forBot = (c) => initial?.github === undefined ? c : githubMode(c, initial.github);
+  let config = forBot(initial?.config ?? EMPTY);
+  const refusedManager = (program) => config.anyPackageManager !== true && NON_BUN_MANAGERS.has(program);
   let install = initial?.install ?? {};
   let loaded = initial?.config !== undefined;
   let device = "none";
@@ -4695,7 +4733,7 @@ function createGuard(initial) {
         live = null;
       }
     }
-    config = mergeConfig(baked, live, trusted);
+    config = forBot(mergeConfig(baked, live, trusted));
     loaded = true;
     return config;
   };
@@ -4788,7 +4826,7 @@ Do not try another way to run it. Tell the person why, and offer the allowed way
             line = arr.join(" ");
         } catch {}
       }
-      const found = parseCommands(line).map((c) => programName(c.argv[0] ?? "")).find((p) => NON_BUN_MANAGERS.has(p));
+      const found = parseCommands(line).map((c) => programName(c.argv[0] ?? "")).find(refusedManager);
       if (found !== undefined)
         return found;
     }
@@ -4798,7 +4836,7 @@ Do not try another way to run it. Tell the person why, and offer the allowed way
     for (const h2 of heredocBodies(command)) {
       const cmds = parseCommands(h2.opener);
       if (cmds.some((c) => SHELL_PROGRAMS.has(programName(c.argv[0] ?? "")))) {
-        const inner = parseCommands(h2.body).map((c) => programName(c.argv[0] ?? "")).find((p) => NON_BUN_MANAGERS.has(p));
+        const inner = parseCommands(h2.body).map((c) => programName(c.argv[0] ?? "")).find(refusedManager);
         if (inner !== undefined)
           return inner;
       }
@@ -4969,7 +5007,7 @@ Do not try another way to run it. Tell the person why, and offer the allowed way
   const bashCheck = async (io, command) => {
     const cfg = await load(io);
     const cmds = parseCommands(command);
-    const manager = cmds.map((c) => programName(c.argv[0] ?? "")).find((p) => NON_BUN_MANAGERS.has(p));
+    const manager = cmds.map((c) => programName(c.argv[0] ?? "")).find(refusedManager);
     if (manager !== undefined)
       return refuse(io, "Bash", [packageManagerRefusal(manager)], "command");
     const written = managerInWrites(command);
