@@ -74,7 +74,18 @@ function tokenize(line, subs) {
     if (c === "$" && line[i + 1] === "'") {
       let j = i + 2;
       while (j < n && line[j] !== "'") {
-        if (line[j] === "\\" && j + 1 < n) {
+        const code = /^\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))/.exec(line.slice(j, j + 10));
+        if (code) {
+          const hex = code[1] ?? code[2] ?? code[3];
+          const point = hex !== undefined ? parseInt(hex, 16) : parseInt(code[4], 8) & 255;
+          if (point === 0) {
+            while (j < n && line[j] !== "'")
+              j += line[j] === "\\" ? 2 : 1;
+            break;
+          }
+          word += point <= 1114111 ? String.fromCodePoint(point) : "";
+          j += code[0].length;
+        } else if (line[j] === "\\" && j + 1 < n) {
           const e = line[j + 1];
           word += e === "n" ? `
 ` : e === "t" ? "\t" : e;
@@ -261,6 +272,7 @@ var KEYWORDS = new Set(["!", "if", "elif", "then", "else", "while", "until", "do
 var SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 function unwrap(argv, env) {
   let a = argv;
+  let fed = {};
   for (let guard = 0;guard < 8 && a.length > 0; guard += 1) {
     const prog = programName(a[0]);
     if (prog === "env") {
@@ -301,6 +313,7 @@ function unwrap(argv, env) {
       while (i < a.length && a[i].startsWith("-"))
         i += ["-I", "-n", "-P", "-L", "-s", "-d", "-E"].includes(a[i]) ? 2 : 1;
       a = a.slice(i);
+      fed = { fed: true };
       continue;
     }
     if (SHELLS.has(prog)) {
@@ -313,7 +326,7 @@ function unwrap(argv, env) {
       return { argv: a, env, script: a.slice(1).join(" ") };
     break;
   }
-  return { argv: a, env, script: null };
+  return { argv: a, env, script: null, ...fed };
 }
 function parseCommands(line, depth = 0) {
   if (depth > MAX_DEPTH)
@@ -326,11 +339,15 @@ function parseCommands(line, depth = 0) {
   let skipNext = false;
   let writeNext = false;
   let writes = [];
+  let chain = 0;
+  let negated = false;
   const end = () => {
     const targets = writes;
+    const loose = negated;
     writes = [];
     if (words.length === 0)
       return;
+    negated = false;
     let i = 0;
     const env = [];
     while (i < words.length && ASSIGNMENT.test(words[i]))
@@ -339,7 +356,7 @@ function parseCommands(line, depth = 0) {
     words = [];
     if (raw.length === 0)
       return;
-    const { argv, env: allEnv, script } = unwrap(raw, env);
+    const { argv, env: allEnv, script, fed } = unwrap(raw, env);
     if (argv.length === 0)
       return;
     if (programName(argv[0]) === "cd" || programName(argv[0]) === "pushd") {
@@ -347,10 +364,10 @@ function parseCommands(line, depth = 0) {
       cd = target === undefined ? "~" : joinCd(cd, target);
       return;
     }
-    out.push(targets.length > 0 ? { argv, env: allEnv, cd, writes: targets } : { argv, env: allEnv, cd });
+    out.push({ argv, env: allEnv, cd, ...targets.length > 0 ? { writes: targets } : {}, ...fed ? { fed } : {}, chain, ...loose ? { loose } : {} });
     if (script !== null) {
       for (const inner of parseCommands(script, depth + 1))
-        out.push({ ...inner, cd: inner.cd === "" ? cd : joinCd(cd, inner.cd) });
+        out.push({ ...inner, chain: undefined, cd: inner.cd === "" ? cd : joinCd(cd, inner.cd) });
     }
   };
   for (const t of tokens) {
@@ -360,7 +377,20 @@ function parseCommands(line, depth = 0) {
         writeNext = t.write === true;
         continue;
       }
+      const skips = negated;
       end();
+      if (t.text.startsWith("|") && t.text !== "||") {
+        if (out.length > 0)
+          out[out.length - 1].loose = true;
+        negated = skips;
+        continue;
+      }
+      if (t.text !== "&&")
+        chain += 1;
+      if (t.text === "||")
+        negated = true;
+      else if (t.text === "(")
+        negated = false;
       continue;
     }
     if (skipNext) {
@@ -371,17 +401,18 @@ function parseCommands(line, depth = 0) {
     }
     if (t.text === "{" || t.text === "}") {
       end();
+      chain += 1;
+      negated = false;
       continue;
     }
-    if (words.length === 0 && KEYWORDS.has(t.text))
+    if (words.length === 0 && KEYWORDS.has(t.text)) {
+      negated ||= t.text === "!";
       continue;
+    }
     words.push(t.text);
   }
   end();
-  for (const body of subs)
-    for (const inner of parseCommands(body, depth + 1))
-      out.push(inner);
-  return out;
+  return [...subs.flatMap((body) => parseCommands(body, depth + 1).map((inner) => ({ ...inner, chain: undefined }))), ...out];
 }
 
 function literalMessage(word) {
@@ -471,8 +502,57 @@ function pushAction(cmd, dir, rest, opaque, out) {
       force = true;
     refspecs.push(w);
   }
-  out.push({ kind: "push", cmd, dir, remote, force, opaque, refspecs, every });
+  if (cmd.fed && remote === null)
+    opaque = opaque ?? "xargs adds the remote";
+  const unread = cmd.fed === true || refspecs.some((s) => /[$`{*?[]/.test(s));
+  out.push({ kind: "push", cmd, dir, remote, force, opaque, refspecs, every, unread });
 }
+var UNREAD_NAME = /[$`{*?[]/;
+var REBASE_VALUE = new Set(["--onto", "-s", "--strategy", "-X", "--strategy-option", "-x", "--exec"]);
+function headAfter(sub, rest) {
+  const stop = rest.indexOf("--");
+  if (stop >= 0 && stop < rest.length - 1)
+    return null;
+  const all = stop < 0 ? rest : rest.slice(0, stop);
+  const plain = all.filter((w) => !w.startsWith("-"));
+  const to = (...names) => {
+    const words = names.filter((w) => w !== undefined);
+    if (words.length === 0)
+      return null;
+    return { names: words.some((w) => UNREAD_NAME.test(w)) ? null : words.map((w) => w.replace(/^(?:refs\/)?heads\//, "")) };
+  };
+  if (sub === "checkout" || sub === "switch") {
+    for (const [j, w] of all.entries()) {
+      const m = (sub === "checkout" ? /^-[A-Za-z]*?[bB](.*)$/ : /^-[A-Za-z]*?[cC](.*)$/).exec(w) ?? /^--(?:orphan|create|force-create)(?:=(.*))?$/.exec(w);
+      if (m) {
+        const made = to(m[1] || all[j + 1]);
+        return made?.names ? { ...made, made: true } : made;
+      }
+    }
+    if (all.includes("-"))
+      return { names: null };
+    if (sub === "checkout" && plain.length > 1 && !all.some((w) => w.startsWith("--")))
+      return null;
+    const track = all.some((w) => /^-(?:[A-Za-z]*t|-t)/.test(w));
+    return to(...all.flatMap((w) => w.startsWith("-") ? w.includes("=") ? [w.slice(w.indexOf("=") + 1)] : [] : track ? [w, w.slice(w.indexOf("/") + 1)] : [w]));
+  }
+  if (sub === "branch")
+    return all.some((w) => /^-(?:[A-Za-z]*[mM]|-mo)/.test(w)) ? to(plain.at(-1)) : null;
+  if (sub === "symbolic-ref")
+    return plain.length > 1 && plain.includes("HEAD") ? to(plain.at(-1)) : null;
+  if (sub === "rebase") {
+    const words = all.filter((w, j) => !w.startsWith("-") && !REBASE_VALUE.has(all[j - 1] ?? ""));
+    return words.length > (all.includes("--root") ? 0 : 1) ? to(words.at(-1)) : null;
+  }
+  if (sub === "bisect")
+    return plain[0] === "reset" ? to(plain[1]) : null;
+  if (sub === "stash")
+    return plain[0] === "branch" ? to(plain[1]) : null;
+  return null;
+}
+var LINE_CONFIG = "\x00config";
+var GIT_CONFIG_FILE = /(?:^|[\s/=])(?:\.git\/(?:config|HEAD|worktrees\/)|\.gitconfig|git\/config)/;
+var CONFIG_READS = new Set(["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]);
 var remoteKey = (dir, name) => `${dir.replace(/^\.\/?/, "").replace(/\/+$/, "")}\x00${name}`;
 var CLONE_VALUE = new Set(["-b", "--branch", "-o", "--origin", "--depth", "-c", "--config", "--reference", "--reference-if-able", "--template", "-u", "--upload-pack", "--separate-git-dir", "--filter", "-j", "--jobs", "--shallow-since", "--shallow-exclude", "--bundle-uri"]);
 function gitActions(cmd, depth, made = new Map) {
@@ -543,24 +623,41 @@ function gitActions(cmd, depth, made = new Map) {
       if (base !== "")
         made.set(remoteKey(join(dir, base), origin), url);
     }
-    if (made.size === 0)
+    if (![...made.keys()].some((k) => k !== LINE_CONFIG))
       made.set("", "");
     return out;
   }
   if (sub === "remote" && (rest[0] === "add" || rest[0] === "set-url")) {
     const pos = rest.slice(1).filter((w) => !w.startsWith("-"));
     made.set(remoteKey(dir, pos[0] ?? ""), pos[pos.length - 1] ?? "");
+    if (rest.some((w) => w.startsWith("--mi")))
+      made.set(LINE_CONFIG, "");
     return out;
   }
+  if (sub === "worktree" && rest[0] === "add") {
+    made.set("", "");
+    return out;
+  }
+  const head = headAfter(sub, rest);
+  if (head !== null)
+    out.push({ kind: "head", cmd, dir, ...head });
   if (sub === "push") {
     pushAction(cmd, dir, rest, opaque, out);
     const p = out[out.length - 1];
     if (p.kind === "push" && made.size > 0) {
-      p.lineRemote = true;
+      if (made.has(LINE_CONFIG))
+        p.lineConfig = true;
+      if (made.size > (p.lineConfig === true ? 1 : 0))
+        p.lineRemote = true;
       const url = made.get(remoteKey(dir, p.remote ?? "origin"));
       if (url !== undefined)
         p.also = [url];
     }
+    return out;
+  }
+  if (sub === "subtree" && rest.includes("push")) {
+    const named = (w) => w === "-P" || w === "--prefix";
+    pushAction(cmd, dir, rest.filter((w, j) => w !== "push" && !named(w) && !named(rest[j - 1])), opaque, out);
     return out;
   }
   if (sub === "send-pack") {
@@ -629,6 +726,8 @@ function gitActions(cmd, depth, made = new Map) {
   if (sub === "config") {
     if (rest.some((w) => HOOKS_PATH.test(w)))
       out.push({ kind: "hook-bypass", cmd, dir, how: "git config core.hooksPath" });
+    if (rest.some((w) => /^(?:push|remote|branch|url|include|includeif)\./i.test(w)) && !rest.some((w) => CONFIG_READS.has(w)) && rest[0] !== "get" && rest[0] !== "list")
+      made.set(LINE_CONFIG, "");
     const key = rest.findIndex((w) => /^alias\./i.test(w));
     if (key >= 0) {
       const value = rest.slice(key + 1).join(" ");
@@ -656,7 +755,7 @@ function expandAlias(tool, value, prefix, args, cmd, depth = 0) {
   }
   const words = parseCommands(value)[0]?.argv ?? [];
   const argv = [...prefix, ...words, ...args];
-  return actionsOf([{ argv, env: cmd.env, cd: cmd.cd }], depth + 1);
+  return actionsOf([{ ...cmd, argv }], depth + 1);
 }
 var REPO_ARG = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
 function repoFromRef(ref) {
@@ -724,6 +823,8 @@ function ghActions(cmd) {
     const fromUrl = target !== undefined && target.includes("://") ? repoFromRef(target) : null;
     return [{ kind: "merge", cmd, dir, repo: fromUrl ?? repo }];
   }
+  if (group === "pr" && verb === "checkout" || group === "co")
+    return [{ kind: "head", cmd, dir, names: null }];
   if (group === "repo" && verb !== undefined && GH_REPO_WRITES.has(verb)) {
     return [{ kind: "repo-write", cmd, dir, repo: targetRepo(words.slice(2).find((w) => !w.startsWith("-"))) }];
   }
@@ -932,13 +1033,18 @@ function actionsOf(cmds, depth = 0) {
   const out = [];
   const made = new Map;
   const lineEnv = [];
+  const lineGit = [];
   for (const cmd of cmds) {
     const prog = programName(cmd.argv[0] ?? "");
     lineEnv.push(...cmd.env.filter((e) => e.startsWith("GH_REPO=")).filter(() => cmd.argv.length === 0));
     if (EXPORTERS.has(prog))
       lineEnv.push(...cmd.argv.slice(1).filter((w) => w.startsWith("GH_REPO=")));
+    if (EXPORTERS.has(prog))
+      lineGit.push(...cmd.argv.slice(1).filter((w) => w.startsWith("GIT_")));
+    if ([...cmd.argv, ...cmd.writes ?? []].some((w) => GIT_CONFIG_FILE.test(w)))
+      made.set(LINE_CONFIG, "");
     if (prog === "git" || prog.startsWith("git-") && GIT_BUILTINS.has(prog.slice(4)))
-      out.push(...gitActions(cmd, depth, made));
+      out.push(...gitActions(lineGit.length > 0 ? { ...cmd, env: [...lineGit, ...cmd.env] } : cmd, depth, made));
     else if (prog === "gh")
       out.push(...ghActions(lineEnv.length > 0 ? { ...cmd, env: [...lineEnv, ...cmd.env] } : cmd));
     else if (HTTP_TOOLS.has(prog))
@@ -3778,6 +3884,7 @@ function validateGuard(doc, ctx = {}) {
   return out;
 }
 
+var FLOOR_CHECKS = ["pinned-images", "non-root"];
 function githubMode(config, mode) {
   const dev = config.developers;
   if (dev === undefined || !dev.people.includes(mode.person.trim().toLowerCase()))
@@ -3791,6 +3898,7 @@ function githubMode(config, mode) {
     mergeBy: undefined,
     openRepos: mode.repos,
     anyPackageManager: dev.anyPackageManager,
+    floorOff: dev.floorOff,
     policyText: dev.policyText,
     policyPack: rules.length > 0 ? { version: 1, rules } : undefined
   };
@@ -3947,6 +4055,15 @@ function pushedBranches(refspecs, current) {
   }
   return out;
 }
+async function headsAt(push, heads, resolver) {
+  const found = [];
+  for (const h2 of [...heads].reverse()) {
+    found.push(...h2.names ?? [null]);
+    if (h2.made && !h2.cmd.loose && h2.cmd.chain !== undefined && h2.cmd.chain === push.cmd.chain && normalizePath(h2.dir) === normalizePath(push.dir))
+      return found;
+  }
+  return [...found, await resolver.currentBranch?.(push.dir) ?? null];
+}
 function governanceMessage(repo) {
   return `${repo} is your org's governance repo. It changes only through the DKOD dashboard, by an org admin. Dkoder does not push, merge or write to it.`;
 }
@@ -4002,8 +4119,13 @@ async function decideBash(cmds, config, resolver, seen = []) {
     }
   }
   const queue = actionsOf(cmds);
+  const heads = [];
   for (let expansions = 0;queue.length > 0; ) {
     const a = queue.shift();
+    if (a.kind === "head") {
+      heads.push(a);
+      continue;
+    }
     if (a.kind === "alias") {
       const value = resolver.alias === undefined ? undefined : await resolver.alias(a.tool, a.dir, a.name);
       if (value === null)
@@ -4065,11 +4187,12 @@ async function decideBash(cmds, config, resolver, seen = []) {
         if (a.every === true)
           return { rule: "pull-request-only", repo, message: `A push of every branch to ${repo} is not allowed. Push one branch by name. ${pr}` };
         const needsHead = (a.refspecs ?? []).length === 0 || (a.refspecs ?? []).some((s) => /(?:^|:)\+?(?:HEAD|@)$/.test(s));
-        const current = needsHead && resolver.currentBranch !== undefined ? await resolver.currentBranch(a.dir) : null;
-        const unread = config.openRepos !== undefined && (a.refspecs ?? []).some((s) => /[$`{]/.test(s));
-        const branches = unread ? null : pushedBranches(a.refspecs ?? [], current);
-        if (branches === null)
-          return { rule: "pull-request-only", repo, message: `Dkoder could not tell which branch this push writes on ${repo}. Name the branch: git push origin <branch>. ${pr}` };
+        const current = needsHead ? await headsAt(a, heads, resolver) : [null];
+        const bare = (a.refspecs ?? []).length === 0 || (a.refspecs ?? []).some((s) => !s.includes(":"));
+        const redirected = bare && (a.lineConfig === true || await resolver.pushRedirects?.(a.dir) === true);
+        const branches = current.flatMap((c) => pushedBranches(a.refspecs ?? [], c) ?? [null]);
+        if (a.unread === true || redirected || !branches.every((b) => b !== null))
+          return { rule: "pull-request-only", repo, message: `Dkoder could not tell which branch this push writes on ${repo}. Write its name in the command: git push origin HEAD:<branch>. ${pr}` };
         const closed = new Set([...MAIN_BRANCHES, ...(config.openRepos ?? []).filter((o) => repos.some((r) => lower2(r) === lower2(o.repo))).map((o) => lower2(o.defaultBranch))]);
         const main = branches.find((b) => closed.has(b.toLowerCase()));
         if (main !== undefined)
@@ -4118,6 +4241,8 @@ function checkFile(path, content, config) {
   const out = [];
   const findings = checkGuardrails({ files: [{ path, content: text }], templatePaths: [] });
   for (const f of findings) {
+    if (config.floorOff?.some((c) => c === f.rule))
+      continue;
     out.push({ rule: f.rule === "no-plaintext-secrets" ? "no-secrets" : "guardrails", message: `${f.rule}: ${f.message}`, ...f.line !== undefined ? { line: f.line } : {} });
   }
   const guard = effectiveGuard(config);
@@ -4482,7 +4607,7 @@ function developersFrom(v) {
   const people = strings(o.people).map((p) => p.trim().toLowerCase());
   if (people.length === 0 || !Array.isArray(o.dkodRepos))
     return;
-  return { people, dkodRepos: strings(o.dkodRepos), rulesOff: strings(o.rulesOff), ...typeof o.policyText === "string" ? { policyText: o.policyText } : {}, ...o.anyPackageManager === true ? { anyPackageManager: true } : {} };
+  return { people, dkodRepos: strings(o.dkodRepos), rulesOff: strings(o.rulesOff), ...typeof o.policyText === "string" ? { policyText: o.policyText } : {}, ...o.anyPackageManager === true ? { anyPackageManager: true } : {}, floorOff: FLOOR_CHECKS.filter((c) => strings(o.floorOff).includes(c)) };
 }
 function configFrom(v) {
   if (typeof v !== "object" || v === null)
@@ -4642,6 +4767,13 @@ function createGuard(initial) {
     async currentBranch(dir) {
       const out = await git(io, await absolute(io, dir), ["symbolic-ref", "--quiet", "--short", "HEAD"]);
       return out === null || out.trim() === "" ? null : out.trim();
+    },
+    async pushRedirects(dir) {
+      const r = await run(io, ["git", "-C", await absolute(io, dir), "config", "--get-regexp", "^(push\\.default|remote\\..*\\.(push|mirror))$"], { timeoutMs: 1e4 }).catch(() => null);
+      if (r === null || r.exitCode !== 0 && r.exitCode !== 1)
+        return true;
+      return r.stdout.split(`
+`).some((l) => l.trim() !== "" && !/^(?:push\.default (?:nothing|simple|current)|remote\..*\.mirror (?:false|no|off|0))$/i.test(l.trim()));
     },
     async repoRemotes(dir) {
       const out = await git(io, await absolute(io, dir), ["remote", "-v"]);
