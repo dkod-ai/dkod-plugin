@@ -1452,6 +1452,24 @@ var K = new Uint32Array([
   3329325298
 ]);
 
+var rank = (priority, owner) => ({ priority, owner });
+var STARTER_RANKS = {
+  "no-plaintext-secrets": rank("must", "security"),
+  "least-privilege-rbac": rank("must", "security"),
+  "tls-everywhere": rank("must", "security"),
+  "non-root-containers": rank("must", "security"),
+  "pinned-base-images": rank("important", "platform"),
+  "no-latest-tag": rank("important", "platform"),
+  "health-probes-required": rank("important", "platform"),
+  "resource-limits-required": rank("important", "platform"),
+  "migration-stack": rank("important", "platform"),
+  "every-service-has-an-owner": rank("nice", "platform"),
+  "structured-logs-only": rank("nice", "platform"),
+  "use-bun": rank("nice", "platform"),
+  "conventional-commits": rank("nice", "platform"),
+  "semantic-versioning": rank("nice", "platform")
+};
+
 var IGNORED_BASENAMES = new Set(["readme.md", "license", "license.md", "licence", "licence.md"]);
 var MAX_ASSET_BYTES = 512 * 1024;
 function splitFrontMatter(source) {
@@ -3972,13 +3990,46 @@ async function freeze(folder, reportFile, io) {
   io.print(JSON.stringify({ ok: true, sha256, counts: { tests: run.length, tagged, original_passed: passed.size, original_failed: 0 }, missing, original_failures: [] }));
   return 0;
 }
-async function unfreeze(folder, io) {
+function archiveParity(dir, had, io) {
+  if (io.rename === undefined) {
+    io.print("dkod-migrate: this computer cannot move the parity files.");
+    return 2;
+  }
+  let n = 1;
+  while (io.walk(join8(dir, `.dkod/full-parity-${n}`), []).length > 0)
+    n += 1;
+  const to = `.dkod/full-parity-${n}`;
+  io.writeFile(join8(join8(dir, to), "README.txt"), "The full parity path's freeze, map and suite, set aside by `unfreeze --short-path`. Nothing reads them.\n");
+  const moved = [];
+  const move = (from, name) => {
+    io.rename(join8(dir, from), join8(join8(dir, to), name));
+    moved.push(from);
+  };
+  if (had)
+    move(".dkod/parity/freeze.json", "freeze.json");
+  if (io.readFile(join8(dir, ".dkod/map/app-map.json")) !== null)
+    move(".dkod/map/app-map.json", "app-map.json");
+  if (suiteFiles(dir, io).length > 0)
+    move("tests/parity", "tests-parity");
+  io.print(JSON.stringify({
+    ok: true,
+    mode: "unfreeze",
+    short_path: true,
+    moved,
+    to,
+    message: "This app is on the short path: no parity suite. When the record does not say the data is in Dev, run `snapshot` again before the import. Then build, run check-build, and call dkoder.migrate.confirm when the builder says deploy."
+  }));
+  return 0;
+}
+async function unfreeze(folder, io, shortPath = false) {
   const dir = folder === "" ? io.cwd : folder;
   if (originalOf(io.readFile(join8(dir, ".dkod/migration.json"))) === null) {
     io.print("dkod-migrate: no .dkod/migration.json with an original app in this folder. Do step 1 of the dkod-migrate skill first.");
     return 2;
   }
   const had = io.readFile(freezePath(dir)) !== null;
+  if (shortPath)
+    return archiveParity(dir, had, io);
   io.rm(freezePath(dir), { force: true });
   io.print(JSON.stringify({
     ok: true,
@@ -4098,6 +4149,7 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
     problems.push(".dkod/parity/freeze.json: missing. Freeze the suite (step 3) before the build is checked.");
   } else {
     const record = frozen;
+    const before = problems.length;
     const files = suiteFiles(dir, io);
     if (files.length === 0 || io.sha256(files.map((f) => join9(dir, f))) !== record.sha256) {
       problems.push("tests/parity: the suite changed after the freeze (sha256 differs). Put the frozen files back; never edit them.");
@@ -4125,6 +4177,8 @@ async function checkBuild(folder, reportFile, io, opts = {}) {
         problems.push(`${title}: ${t === undefined ? "not in the report" : `failed (${t.status})`} on the dk- app`);
       }
     }
+    if (problems.length > before)
+      problems.push("tests/parity: this folder is on the full parity path (a frozen suite). Only when the builder chooses the short path: call dkoder.migrate.start with short_path: true, then run `dkod-migrate.mjs unfreeze <folder> --short-path` (and `snapshot` again before the import, when the data is not in Dev).");
   }
   const sources = io.walk(dir, SKIP);
   const map = json3(io.readFile(join9(dir, ".dkod/map/app-map.json")));
@@ -5644,7 +5698,7 @@ var USAGE = [
   "  node dkod-migrate.mjs check-map <the dk- app's folder> [--original-url http://localhost:<port>]",
   "  node dkod-migrate.mjs serve-copy <the dk- app's folder> <the folder of the original's copy>",
   "  node dkod-migrate.mjs freeze <the dk- app's folder> <report.json>",
-  "  node dkod-migrate.mjs unfreeze <the dk- app's folder>",
+  "  node dkod-migrate.mjs unfreeze <the dk- app's folder> [--short-path]",
   "  node dkod-migrate.mjs render <template.md> <the dk- app's folder> [values.json] [--force]",
   "  node dkod-migrate.mjs check-build <the dk- app's folder> <report.json>",
   "  node dkod-migrate.mjs install-restart <the dk- app's folder>",
@@ -6289,7 +6343,7 @@ async function runMigrateCli(argv, io) {
   if (command === "freeze" && folder !== undefined)
     return await freeze(folder, reportFile, io);
   if (command === "unfreeze" && folder !== undefined)
-    return await unfreeze(folder, io);
+    return await unfreeze(folder, io, argv.includes("--short-path"));
   if (command === "check-build" && folder !== undefined) {
     const rest = argv.slice(2);
     return await checkBuild(folder, rest.find((a) => !a.startsWith("--")), io, { dataInDev: rest.includes("--data-in-dev") });
