@@ -113,7 +113,7 @@ function jsDrivers(text) {
   try {
     const pkg = JSON.parse(text);
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-    return JS_DRIVERS.filter((d) => (d in deps));
+    return JS_DRIVERS.filter((d) => d in deps);
   } catch {
     return [];
   }
@@ -2012,11 +2012,11 @@ var NOT_STARTED = 127;
 var platform = (io) => io.platform ?? process.platform;
 var missing = (r) => r.status === NOT_STARTED || r.status === 9009 || /No module named '?alembic\b/.test(`${r.stdout}
 ${r.stderr}`);
-function alembicCommands(dir, exists, os) {
+function alembicCommands(dir, exists, os, iniDir = dir) {
   const args = ["upgrade", "head"];
   const out = [];
-  for (const venv of [".venv", "venv"]) {
-    const bin = os === "win32" ? join4(dir, `${venv}\\Scripts\\alembic.exe`) : join4(dir, `${venv}/bin/alembic`);
+  for (const [base, venv] of [...new Set([dir, iniDir])].flatMap((d) => [[d, ".venv"], [d, "venv"]])) {
+    const bin = os === "win32" ? join4(base, `${venv}\\Scripts\\alembic.exe`) : join4(base, `${venv}/bin/alembic`);
     if (exists(bin))
       out.push({ cmd: bin, args });
   }
@@ -2040,7 +2040,7 @@ async function alembicApplied(alembic, before) {
   return h.stdout.split(`
 `).filter((l) => l.includes(" -> ")).length - before.length;
 }
-var NO_MIGRATION_TOOL = "No migration tool found: expected drizzle.config.ts (or .js, .mjs), alembic.ini, or a db:migrate script in package.json (the node-service template's plain SQL migrations) in the app folder.";
+var noMigrationTool = (dir) => `No migration tool found. Checked ${["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs", "alembic.ini"].map((f) => join4(dir, f)).join(", ")}, a db:migrate script in ${join4(dir, "package.json")} (the node-service template's plain SQL migrations) and ${join4(dir, "app/alembic.ini")}. Pass --dir with the folder that holds alembic.ini or the drizzle config.`;
 function hasDbMigrateScript(pkg) {
   if (pkg === null)
     return false;
@@ -2053,7 +2053,7 @@ function hasDbMigrateScript(pkg) {
 }
 async function runMigrate(flags, io, cwd, exists) {
   const say = (line) => io.print(`dkod-db: ${line}`);
-  const dir = flags.get("dir") ?? cwd;
+  const dir = resolvePath(cwd, flags.get("dir") ?? ".");
   const refusal = originalFolderRefusal(dir, cwd, io.readFile);
   if (refusal) {
     say(refusal);
@@ -2078,13 +2078,18 @@ async function runMigrate(flags, io, cwd, exists) {
     return 2;
   }
   const drizzle = ["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs"].some((f) => exists(join4(dir, f)));
-  const alembic = !drizzle && exists(join4(dir, "alembic.ini"));
-  const script = !drizzle && !alembic && hasDbMigrateScript(io.readFile(join4(dir, "package.json")));
+  const rootIni = !drizzle && exists(join4(dir, "alembic.ini"));
+  const script = !drizzle && !rootIni && hasDbMigrateScript(io.readFile(join4(dir, "package.json")));
+  const iniDir = rootIni ? dir : !drizzle && !script && exists(join4(dir, "app/alembic.ini")) ? join4(dir, "app") : null;
+  const alembic = iniDir !== null;
   if (!drizzle && !alembic && !script) {
-    say(NO_MIGRATION_TOOL);
+    say(noMigrationTool(dir));
     return 2;
   }
-  const tries = drizzle ? [{ cmd: "bunx", args: ["drizzle-kit", "migrate"] }] : script ? [{ cmd: "bun", args: ["run", "db:migrate"] }] : alembicCommands(dir, exists, platform(io));
+  if (alembic)
+    say(`using ${join4(iniDir, "alembic.ini")}`);
+  const runIn = iniDir ?? dir;
+  const tries = drizzle ? [{ cmd: "bunx", args: ["drizzle-kit", "migrate"] }] : script ? [{ cmd: "bun", args: ["run", "db:migrate"] }] : alembicCommands(dir, exists, platform(io), runIn);
   const name = drizzle ? "drizzle-kit" : script ? "bun run db:migrate" : "alembic";
   const env = { DATABASE_URL: url };
   for (const key of ["PATH", "HOME", "USER", "USERPROFILE", "TMPDIR", "TEMP", "SystemRoot", "LANG"])
@@ -2095,14 +2100,14 @@ async function runMigrate(flags, io, cwd, exists) {
   let before = null;
   for (const t of tries) {
     if (alembic) {
-      const cur = await io.run(t.cmd, [...t.args.slice(0, -2), "current"], env, dir);
+      const cur = await io.run(t.cmd, [...t.args.slice(0, -2), "current"], env, runIn);
       if (missing(cur)) {
         result = cur;
         continue;
       }
       before = cur.status === 0 ? alembicRevisions(cur.stdout) : null;
     }
-    result = await io.run(t.cmd, t.args, env, dir);
+    result = await io.run(t.cmd, t.args, env, runIn);
     used = t;
     if (!missing(result))
       break;
@@ -2112,7 +2117,7 @@ async function runMigrate(flags, io, cwd, exists) {
     return 1;
   }
   const tool = { name };
-  const revisions = alembic && before && result.status === 0 ? await alembicApplied((args) => io.run(used.cmd, [...used.args.slice(0, -2), ...args], env, dir), before) : null;
+  const revisions = alembic && before && result.status === 0 ? await alembicApplied((args) => io.run(used.cmd, [...used.args.slice(0, -2), ...args], env, runIn), before) : null;
   if (revisions !== null)
     say(`${tool.name} finished with exit status ${result.status}; ${revisions} revision${revisions === 1 ? "" : "s"} applied.`);
   else {
@@ -3841,7 +3846,7 @@ var kebab = { ...toKebab };
 kebab.column.to = fromKebab;
 
 // ../../node_modules/.bun/postgres@4.1.1/node_modules/postgres/src/build.js
-var isQuery = Symbol("query");
+var isQuery = /* @__PURE__ */ Symbol("query");
 
 class NotTagged {
   then() {
@@ -4125,7 +4130,7 @@ var channels = {
   pool: plain2("postgres:pool"),
   notice: plain2("postgres:notice")
 };
-var done = Symbol("done");
+var done = /* @__PURE__ */ Symbol("done");
 var now = () => performance.now();
 var userName = (options) => typeof options.user === "function" ? null : options.user;
 function active(t) {
@@ -5390,8 +5395,8 @@ var noop4 = () => {};
 var ending = /^\s*(commit|end|abort|rollback(?!\s+to\b)|prepare\s+transaction)\b/i;
 var limit = 1000;
 var refused = "postgres.js: query could not be built";
-var skip = Symbol("skip");
-var held = Symbol("held");
+var skip = /* @__PURE__ */ Symbol("skip");
+var held = /* @__PURE__ */ Symbol("held");
 var unknown = 100;
 var states = new WeakMap;
 var after = 16;
@@ -6594,7 +6599,7 @@ function Rows(columns) {
   return state;
 }
 function Parsed(columns, parsers) {
-  const state = Rows(columns), list = columns.map(typeof parsers === "function" ? (c) => parsers(c) || null : (c) => (c.type in parsers) ? parsers[c.type] || null : c.parser);
+  const state = Rows(columns), list = columns.map(typeof parsers === "function" ? (c) => parsers(c) || null : (c) => c.type in parsers ? parsers[c.type] || null : c.parser);
   if (list.every((x, i) => x === columns[i].parser))
     return state;
   const variants = state.variants || (state.variants = []), found = variants.find((v) => v.list.every((x, i) => x === list[i]));
@@ -8141,7 +8146,7 @@ function parseOptions(a, b) {
     user,
     pass: o.pass || o.password || url.url.password || env.PGPASSWORD || "",
     ...Object.entries(defaults).reduce((acc, [k, d]) => {
-      const value = k in o && o[k] !== undefined ? o[k] : (k in query) ? query[k] === "disable" || query[k] === "false" ? false : query[k] : k === "ssl" && env.PGSSLMODE || env["PG" + k.toUpperCase()] || d;
+      const value = k in o && o[k] !== undefined ? o[k] : k in query ? query[k] === "disable" || query[k] === "false" ? false : query[k] : k === "ssl" && env.PGSSLMODE || env["PG" + k.toUpperCase()] || d;
       acc[k] = typeof value === "string" && ints.includes(k) ? +value : value;
       return acc;
     }, {}),

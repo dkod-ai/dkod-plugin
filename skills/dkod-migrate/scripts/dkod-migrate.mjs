@@ -4073,7 +4073,7 @@ function importMissing(dir, io, dataInDev = false) {
   const databases = Array.isArray(rec.databases) ? rec.databases : [];
   const bases = Array.isArray(rec.bases) ? rec.bases : [];
   const flatOnly = databases.length === 0 && bases.length > 0 && bases.every((b) => isRec5(b) && (b.kind === "json" || b.kind === "csv"));
-  const tool = ["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs", "alembic.ini"].some((f) => io.readFile(join9(dir, f)) !== null);
+  const tool = ["drizzle.config.ts", "drizzle.config.js", "drizzle.config.mjs", "alembic.ini", "app/alembic.ini"].some((f) => io.readFile(join9(dir, f)) !== null);
   if (flatOnly && !tool)
     return [];
   return ["the original's data is not in Dev yet: run `dkod-db.mjs import --app <key> --from snapshot --dir <folder>` after db:migrate (add `--no-data` when the builder chose to bring no data)."];
