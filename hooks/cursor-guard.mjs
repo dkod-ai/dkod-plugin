@@ -21,6 +21,7 @@
 //     transcript has the question before the next call runs, so the first change after each new
 //     question (a write, a changing command, a DKOD tool) is denied once: ask again in plain text and
 //     end the turn if it was skipped, run the call again if the builder answered.
+//     DKO-3717: no hold when a DKOD call's `askedQuestions` answers every new question of the transcript.
 //     An open migration keeps going: a stop whose last message asks the builder nothing is sent on,
 //     up to KEEP_LIMIT times in a row.
 //   DKOD Signals: the MCP server is remote and cannot see this computer, so this hook looks for the
@@ -278,7 +279,7 @@ const gateOn = (input) => !gateOff() && dkodToolsHere(input?.transcript_path) !=
  * Reads only the transcript's last 4 MB. No transcript: nothing asked, no text.
  */
 function transcriptFacts(path) {
-  const facts = { asks: 0, askedThisTurn: false, lastText: "" };
+  const facts = { asked: [], cut: false, askedThisTurn: false, lastText: "" };
   if (typeof path !== "string" || path === "") return facts;
   let raw = "";
   try {
@@ -286,6 +287,7 @@ function transcriptFacts(path) {
     try {
       const size = fstatSync(fd).size;
       const length = Math.min(size, 4 * 1024 * 1024);
+      facts.cut = length < size;
       const buf = Buffer.alloc(length);
       readSync(fd, buf, 0, length, size - length);
       raw = buf.toString("utf8");
@@ -306,12 +308,55 @@ function transcriptFacts(path) {
     if (row?.role !== "assistant") continue;
     const text = content.filter((c) => c?.type === "text" && typeof c.text === "string").map((c) => c.text).join("\n").trim();
     if (text !== "") facts.lastText = text;
-    if (content.some((c) => c?.type === "tool_use" && /^ask_?question$/i.test(String(c.name ?? "")))) {
-      facts.asks += 1;
+    const asks = content.filter((c) => c?.type === "tool_use" && /^ask_?question$/i.test(String(c.name ?? "")));
+    if (asks.length > 0) {
+      // One entry per message that asked, with the questions of its calls; [] when one cannot be read.
+      const questions = asks.map((c) => (Array.isArray(c.input?.questions) ? c.input.questions : []));
+      facts.asked.push(questions.some((q) => q.length === 0) ? [] : questions.flat().map((q) => ({
+        prompt: typeof q?.prompt === "string" ? q.prompt : "",
+        labels: (Array.isArray(q?.options) ? q.options : []).map((o) => askText(o?.label)).filter(Boolean),
+      })));
       facts.askedThisTurn = true;
     }
   }
   return facts;
+}
+
+const askText = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().toLowerCase() : "");
+
+/** An askedQuestions item with a real answer. A missing answerKind is read as apps/api agent-tolerance.ts does. */
+function answers(item, labels) {
+  const answer = askText(item?.answer);
+  const options = Array.isArray(item?.options) ? item.options.map(askText) : [];
+  if (!labels.includes(answer) && ["", "skip", "skipped", "dismissed"].includes(answer)) return false;
+  const kind = item?.answerKind || (labels.length > 0 || options.includes(answer) ? "option" : "text");
+  return kind === "text" || (kind === "option" && (labels.length === 0 || labels.includes(answer)));
+}
+
+/**
+ * DKO-3717: a DKOD call whose askedQuestions answers every question asked since the last check counts as the check.
+ * Any doubt keeps the hold: an unreadable or cut transcript, or a question with the text of an earlier one.
+ */
+function noteAnswered(chat, transcriptPath, args) {
+  const all = readState();
+  const rec = chat ? all[chat] : undefined;
+  if (!rec || !Array.isArray(args?.askedQuestions)) return;
+  const { asked, cut } = transcriptFacts(transcriptPath);
+  const seen = rec.asksSeen ?? 0;
+  const pending = asked.slice(seen);
+  if (cut || pending.length === 0 || pending.some((questions) => questions.length === 0)) return;
+  const earlier = new Set(asked.slice(0, seen).flat().map((q) => askText(q.prompt)));
+  const items = [...args.askedQuestions];
+  const answered = pending.flat().every(({ prompt, labels }) => {
+    const text = askText(prompt);
+    const at = items.findIndex((item) => askText(item?.question) === text && answers(item, labels));
+    if (text === "" || earlier.has(text) || at < 0) return false;
+    items.splice(at, 1);
+    return true;
+  });
+  if (!answered) return;
+  rec.asksSeen = asked.length;
+  writeState(all);
 }
 
 /** The message ends by asking the builder something: a question mark in its last lines. */
@@ -333,11 +378,14 @@ function holdAfterQuestion(chat, transcriptPath) {
   const all = readState();
   const rec = chat ? all[chat] : undefined;
   if (!rec) return;
-  const { asks } = transcriptFacts(transcriptPath);
-  if (asks <= (rec.asksSeen ?? 0)) return;
-  rec.asksSeen = asks;
+  const { asked } = transcriptFacts(transcriptPath);
+  if (asked.length <= (rec.asksSeen ?? 0)) return;
+  const prompts = asked.slice(rec.asksSeen ?? 0).flat().map((q) => q.prompt.replace(/\s+/g, " ").trim()).filter(Boolean);
+  const named = prompts.map((p) => `"${p.length > 120 ? `${p.slice(0, 120)}…` : p}"`).join(", ");
+  const about = named === "" ? "" : ` Not checked yet: ${named}.`;
+  rec.asksSeen = asked.length;
   writeState(all);
-  out({ permission: "deny", user_message: "DKOD: a skipped question is not an answer. The agent checks it before it goes on.", agent_message: ASK_FIRST });
+  out({ permission: "deny", user_message: `DKOD: a skipped question is not an answer. The agent checks it before it goes on.${about}`, agent_message: `${ASK_FIRST}${about}` });
 }
 
 /** The command split into top-level parts at unquoted ; & | and newlines; null if it uses $( ` < > . */
@@ -1346,15 +1394,19 @@ if (event === "beforeMCPExecution" || (event === "" && "tool_name" in input)) {
       writePending(all);
     }
   }
-  if (tool !== REPORT_TOOL && tool !== "dkoder.session.start") holdAfterQuestion(chat, input.transcript_path);
+  // tool_input comes as an object or as JSON text.
+  let args = input.tool_input;
+  if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = null; } }
+  if (tool !== REPORT_TOOL && tool !== "dkoder.session.start") {
+    noteAnswered(chat, input.transcript_path, args);
+    holdAfterQuestion(chat, input.transcript_path);
+  }
   if (tool === "dkoder.remove") {
     out({ permission: "ask", user_message: "DKOD: this removes the app from production. Allow only if you asked for that." });
   }
   // 2026-11-03 (Haim): the switch question is a real Cursor pop-up, not only a line in the chat.
   // Allow is the builder's Confirm; Skip is "Not now", and the next chat asks again.
   if (tool === "dkoder.migrate.switch") {
-    let args = input.tool_input;
-    if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = null; } }
     const raw = typeof args?.appKey === "string" ? args.appKey : "";
     const key = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(raw) ? raw.replace(/^dk-/, "") : "";
     const said = key === ""
@@ -1363,10 +1415,9 @@ if (event === "beforeMCPExecution" || (event === "" && "tool_name" in input)) {
     out({ permission: "ask", user_message: said, agent_message: SWITCH_SKIPPED });
   }
   if (tool === "dkoder.session.start") {
-    // tool_input comes as an object or as JSON text.
-    let args = input.tool_input;
-    if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = null; } }
     markDkodChat(chat, args?.appKey);
+    // After the mark: a fresh chat has no record before it.
+    noteAnswered(chat, input.transcript_path, args);
   }
   if (tool === "dkoder.signals.setup") noteSignalsSetup();
   out({});
