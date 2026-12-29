@@ -3182,9 +3182,36 @@ function staticRoutes(dir, io) {
   }
   return [...out].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
 }
+function replacedByQuery(listed, roots, io) {
+  const queried = listed.filter((r) => r.includes("?")).map(normalizeRoute);
+  const paths = new Set(queried);
+  for (const root of queried.length === 0 ? [] : new Set(roots)) {
+    for (const f of io.walk(root, ROUTE_SKIP)) {
+      if (!/(?:^|\/)netlify\.toml$/.test(f))
+        continue;
+      for (const block of (io.readFile(join6(root, f)) ?? "").split(/^\s*(?=\[)/m)) {
+        if (!block.startsWith("[[redirects]]"))
+          continue;
+        const [from, to] = ["from", "to"].map((key) => new RegExp(`^\\s*${key}\\s*=\\s*(["'])(/[^"']*)\\1`, "m").exec(block)?.[2]);
+        if (from === undefined || to === undefined || from.startsWith("/.netlify/") || !to.startsWith("/.netlify/functions/") || to.includes("?"))
+          continue;
+        const splat = from.endsWith("/*") && to.endsWith("/:splat");
+        const a = splat ? from.slice(0, -1) : normalizeRoute(from);
+        const b = splat ? to.slice(0, -":splat".length) : normalizeRoute(to);
+        for (const p of queried) {
+          for (const [x, y] of [[a, b], [b, a]]) {
+            if (splat ? p.startsWith(x) : p === x)
+              paths.add(splat ? y + p.slice(x.length) : y);
+          }
+        }
+      }
+    }
+  }
+  return (route) => !route.includes("?") && route !== "/" && !HEALTH.has(route) && paths.has(normalizeRoute(route));
+}
 function pageRoutes(routes, html = new Set, hasPackage = true) {
   const pages = routes.filter((r) => html.has(r));
-  const candidates = hasPackage ? routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:\/|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r)) : [];
+  const candidates = hasPackage ? routes.filter((r) => !/^\/(?:api|healthz|readyz|livez|metrics)(?:[/?]|$)/.test(r) && !/\.[a-z0-9]{1,5}$/i.test(r.replace(/\?.*$/, ""))) : [];
   return [...new Set([...pages, ...candidates])].slice(0, MAX_BROWSER_PAGES);
 }
 function isSamplePage(source, renderedText) {
@@ -3288,7 +3315,7 @@ function routeVerdict(route, dk, original, dkRoutes, source) {
     return `answered ${String(dk.status)}, the original answers ${String(original.status)} (captured from ${source})`;
   if (dk.final_path !== original.final_path)
     return `landed on ${dk.final_path}, the original lands on ${original.final_path} (captured from ${source})`;
-  if (dk.status === 404 && !dkRoutes.has(route))
+  if (dk.status === 404 && !dkRoutes.has(route.replace(/\?.*$/, "")))
     return `answered 404 like the original, but the dk- app has no route ${route}`;
   if (dk.status >= 500 && !BOTH_5XX_PASSES)
     return `answered ${String(dk.status)}, and the original answers ${String(original.status)} too (captured from ${source}): a server error is never a pass`;
@@ -3373,7 +3400,17 @@ async function verifyApp(folder, io, args = []) {
   const extrasOriginal = discoverRouteExtras(original, io);
   const extrasDir = original === dir ? { websocket: [], cron: [], branchesOnPath: false } : discoverRouteExtras(dir, io);
   const extras = { websocket: [...new Set([...extrasOriginal.websocket, ...extrasDir.websocket])].sort(), cron: [...new Set([...extrasOriginal.cron, ...extrasDir.cron])].sort(), branchesOnPath: extrasOriginal.branchesOnPath || extrasDir.branchesOnPath };
-  const routes = [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...original === dir ? [] : verifyRoutes(discoverRoutes(dir, io)), ...staticRoutes(dir, io), ...staticRoutes(original, io), ...previous.routes])].sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
+  const replaced = replacedByQuery(previous.routes, [original, dir], io);
+  const dropped = new Set;
+  const kept = (route) => {
+    if (!replaced(route))
+      return true;
+    if (!dropped.has(route))
+      io.print(`${route}: replaced by the entry with a query in .dkod/verify.json`);
+    dropped.add(route);
+    return false;
+  };
+  const routes = [...new Set([...verifyRoutes(discoverRoutes(original, io)), ...original === dir ? [] : verifyRoutes(discoverRoutes(dir, io)), ...staticRoutes(dir, io), ...staticRoutes(original, io), ...previous.routes])].filter(kept).sort((a, b) => a === "/" ? -1 : b === "/" ? 1 : a.localeCompare(b)).slice(0, MAX_ROUTES);
   const record = { ok: false, routes, websocket: [...new Set([...extras.websocket, ...previous.websocket])].sort(), cron: [...new Set([...extras.cron, ...previous.cron])].sort(), results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
   if (extras.branchesOnPath && routes.length === 1 && routes[0] === "/") {
     record.incomplete = true;
@@ -3457,7 +3494,7 @@ async function verifyApp(folder, io, args = []) {
         }
       }
     }
-    const assets = [...new Set([...pagePaths(up.home.html), ...fileUrls(dir, io)])].filter((p) => !routes.includes(p));
+    const assets = [...new Set([...pagePaths(up.home.html), ...fileUrls(dir, io)])].filter((p) => !routes.includes(p) && kept(p));
     record.assets = assets.length;
     await check(assets, false);
     if (app.exited())
