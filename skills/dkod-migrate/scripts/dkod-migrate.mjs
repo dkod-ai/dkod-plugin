@@ -5122,6 +5122,7 @@ async function filesCommand(folder, io, args = []) {
 }
 
 import { createHash as createHash4 } from "node:crypto";
+import * as nodePath from "node:path";
 var MIGRATION_STACK_DEFAULTS = {
   folderPrefix: "dk-",
   denyDependencies: ["express", "sqlite3", "better-sqlite3", "mongoose", "mysql2", "prisma", "npm"],
@@ -5563,8 +5564,8 @@ function probeRule(f, sources) {
   }
   return out;
 }
-var baseName3 = (p) => p.replace(/\/+$/, "").split("/").pop() ?? "";
-var parentOf = (p) => p.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
+var trimSeps = (p) => p.replace(/[\\/]+$/, "");
+var baseName3 = (p) => trimSeps(p).split(/[\\/]/).pop() ?? "";
 function appKeyRule(f, io) {
   const text = f.read(".dkod/migration.json");
   if (text === null)
@@ -5583,7 +5584,7 @@ function appKeyRule(f, io) {
   }
   if (typeof record.original === "string" && record.original !== "") {
     const original = baseName3(record.original);
-    const archive = join13(parentOf(record.original), `${original}-archive`);
+    const archive = `${trimSeps(record.original)}-archive`;
     if (io.realpath(archive) !== null) {
       out.push(finding("two-app-keys", null, null, `${archive} is there while this migration is still open: an earlier switch left a second copy of ${original}.`, "warn"));
     }
@@ -5655,20 +5656,22 @@ function preflightFindings(dir, io, overrides = {}) {
     findings: findings.filter((x) => !off.includes(x.rule)).map((x) => overrides[x.rule]?.text === undefined ? x : { ...x, fix: overrides[x.rule].text })
   };
 }
-function preflight(folder, io, args = []) {
+var fromCwd = (cwd, p, path = nodePath) => path.resolve(cwd, p);
+function preflight(folder, io, args = [], path) {
   if (!folder) {
     io.print("dkod-migrate: preflight needs the dk- app's folder.");
     return 2;
   }
-  const dir = folder.startsWith("/") ? folder : join13(io.cwd, folder);
+  const dir = fromCwd(io.cwd, folder, path);
   if (io.readFile(join13(dir, "package.json")) === null && io.readFile(join13(dir, "Dockerfile")) === null) {
     io.print(`dkod-migrate: ${dir} has no package.json and no Dockerfile. Run preflight on the dk- app's folder.`);
     return 2;
   }
-  const rulesFile = flagValue(args, "--rules");
+  const rulesArg = flagValue(args, "--rules");
+  const rulesFile = rulesArg === undefined ? undefined : fromCwd(io.cwd, rulesArg, path);
   let overrides = {};
   if (rulesFile !== undefined) {
-    const text = io.readFile(rulesFile.startsWith("/") ? rulesFile : join13(io.cwd, rulesFile));
+    const text = io.readFile(rulesFile);
     if (text === null) {
       io.print(`dkod-migrate: ${rulesFile} is not there. Save the answer of dkoder.preflight.rules to it, or run preflight with no --rules.`);
       return 2;
