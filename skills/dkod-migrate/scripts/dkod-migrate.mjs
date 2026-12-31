@@ -5200,7 +5200,7 @@ var RECOGNISERS = [
     label: "Structured JSON logs",
     test: (h) => has(h, "log") && has(h, "json"),
     checks: [
-      check("content.forbid", { pattern: "\\bconsole\\.(?:log|info|debug)\\(", paths: ["*.{ts,tsx,js,jsx,mjs,cjs}"], exclude: ["**/test/**", "**/tests/**", "*.test.*", "*.spec.*", "**/scripts/**"] }, { message: "Log through the JSON logger, not console.log", level: "warn" })
+      check("content.forbid", { pattern: "\\bconsole\\.(?:log|info|debug)\\(", paths: ["*.{ts,tsx,js,jsx,mjs,cjs}"], exclude: ["**/test/**", "**/tests/**", "*.test.*", "*.spec.*", "**/scripts/**"] }, { message: "Log through the JSON logger, not console.log.", level: "warn" })
     ]
   },
   {

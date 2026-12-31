@@ -8494,7 +8494,7 @@ process.exitCode = await runDbCli(process.argv.slice(2), {
   },
   spawnDetached: (args, logPath) => {
     const log = openSync2(logPath, "w");
-    const child = spawn2(process.execPath, [process.argv[1], ...args], { detached: true, stdio: ["ignore", log, log], env: process.env });
+    const child = spawn2(process.execPath, [...process.execArgv, process.argv[1], ...args], { detached: true, stdio: ["ignore", log, log], env: process.env });
     closeSync2(log);
     child.on("exit", () => {
       if (child.pid !== undefined)

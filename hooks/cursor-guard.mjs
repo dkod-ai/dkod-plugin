@@ -799,10 +799,11 @@ const denyBrowser = () => out({ permission: "deny", user_message: "DKOD: do not 
 const TMP_DENY = (path) =>
   `Do not write to the fixed path ${path}: other users of this computer may own it. Run mktemp -d once, keep that folder, and write every scratch file (curl or wget output, saved answers, notes, logs) there.`;
 
-/** `node <scripts>/dkod-graph.mjs ensure <folder> --out <dir>` with <dir> outside the guarded folder. */
+/** `node` or `bun [--no-env-file] <scripts>/dkod-graph.mjs ensure <folder> --out <dir>` with <dir> outside the guarded folder. */
 function graphReadsOnly(w, here, guarded) {
   const i = w.findIndex((x) => /(^|[\\/])dkod-graph\.mjs$/.test(x));
-  if (i < 1 || !/^node(\.exe)?$/.test(String(w[0]).split(/[\\/]/).pop()) || w[i + 1] !== "ensure") return false;
+  const run = [String(w[0]).split(/[\\/]/).pop().replace(/\.exe$/, ""), ...w.slice(1, i)].join(" ");
+  if (i < 1 || !["node", "bun", "bun --no-env-file"].includes(run) || w[i + 1] !== "ensure") return false;
   const o = w.indexOf("--out", i);
   return o > i && typeof w[o + 1] === "string" && !guarded(at(here, w[o + 1]));
 }

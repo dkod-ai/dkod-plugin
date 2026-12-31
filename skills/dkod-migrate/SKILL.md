@@ -27,6 +27,7 @@ The goal is simple: the app runs on DKOD, with its data. Copy the app's code int
 - Never change the builder's data stores or their users: no `ALTER ROLE`, `GRANT`, `CREATE DATABASE`, `createdb`, `dropdb`, no new local data store, no containers. The snapshot only reads the original's store. If it cannot read it, show the builder the sentence it printed and wait.
 - Do not make a code graph in a migration, and do not write an app map, screenshots or a parity suite: this migration does not use them.
 - Keep scratch files in one run folder: `mktemp -d` once at the start (the dkod skill's scratch-files rule), never in the app folders.
+- With no Node (`node -v` fails), run every `node <script>` here and in DKOD's tool answers the way the dkod skill's rules say for that case.
 - Never do a step twice. An app that is already migrating, or already in prod, is continued: "Continue a migration" (below) says how. Start over only when the builder chose Start over.
 
 ## Steps

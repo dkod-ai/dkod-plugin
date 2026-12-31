@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 // Cursor's sandbox reaches the network only through the proxy it puts in HTTPS_PROXY. Node's fetch
 // uses that proxy only with NODE_USE_ENV_PROXY=1 (Node 22.21+, 24.5+), so the script runs itself again with it.
 if ((process.env.HTTPS_PROXY || process.env.https_proxy) && !process.env.NODE_USE_ENV_PROXY) {
-  const again = spawnSync(process.execPath, process.argv.slice(1), { stdio: "inherit", env: { ...process.env, NODE_USE_ENV_PROXY: "1" } });
+  const again = spawnSync(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { stdio: "inherit", env: { ...process.env, NODE_USE_ENV_PROXY: "1" } });
   process.exit(again.status ?? 1);
 }
 

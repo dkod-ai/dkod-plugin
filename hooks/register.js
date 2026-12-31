@@ -2948,6 +2948,24 @@ function readPack(raw) {
   return { version: 1, rules };
 }
 
+var rank = (priority, owner) => ({ priority, owner });
+var STARTER_RANKS = {
+  "no-plaintext-secrets": rank("must", "security"),
+  "least-privilege-rbac": rank("must", "security"),
+  "tls-everywhere": rank("must", "security"),
+  "non-root-containers": rank("must", "security"),
+  "pinned-base-images": rank("important", "platform"),
+  "no-latest-tag": rank("important", "platform"),
+  "health-probes-required": rank("important", "platform"),
+  "resource-limits-required": rank("important", "platform"),
+  "migration-stack": rank("important", "platform"),
+  "every-service-has-an-owner": rank("nice", "platform"),
+  "structured-logs-only": rank("nice", "platform"),
+  "use-bun": rank("nice", "platform"),
+  "conventional-commits": rank("nice", "platform"),
+  "semantic-versioning": rank("nice", "platform")
+};
+
 var IGNORED_BASENAMES = new Set(["readme.md", "license", "license.md", "licence", "licence.md"]);
 var MAX_ASSET_BYTES = 512 * 1024;
 
