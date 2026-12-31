@@ -1433,7 +1433,7 @@ var absolutePath = (cwd, path) => path.startsWith("/") || /^[A-Za-z]:[\\/]/.test
 var USAGE = "Usage: node dkod-policy.mjs check --saved [folder], or node dkod-policy.mjs check <policy file> [folder]";
 var SAVED_POLICY = [".dkod", "policy", "last.json"];
 var SAVED_POLICY_MAX_AGE_MS = 12 * 60 * 60 * 1000;
-var NO_SAVED = "No saved answer of dkoder.policy from the last 12 hours on this computer. Call dkoder.policy, then run this command again. If it still says this, write the answer with the Write tool (never node -e, echo or a heredoc) to a file in the run's scratch folder, and run: node dkod-policy.mjs check <that file> <the app's folder>.";
+var NO_SAVED = "No saved answer of dkoder.policy from the last 12 hours on this computer. Only the dkod hook in Cursor saves the answer: with it, call dkoder.policy, then run this command again. Without the hook, or if it says this again, call dkoder.policy and write the answer with the Write tool (never node -e, echo or a heredoc) to a file in the run's scratch folder, and run: node dkod-policy.mjs check <that file> <the app's folder>.";
 async function runPolicyCli(argv, io) {
   const [command, policyFile, folder, ...rest] = argv;
   if (command !== "check" || !policyFile || rest.length > 0) {

@@ -35,7 +35,7 @@
 // disconnected): it cannot open a session, so the gate would only leave the builder stuck.
 //
 // Never logs a command: the upload command carries a one-use upload link.
-import { accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -169,6 +169,15 @@ const CHECK_FIRST = [
 function out(answer) {
   process.stdout.write(JSON.stringify(answer));
   process.exit(0);
+}
+
+/** DKO-2662: input the hook could not read is let through, and leaves one line: never what it said. */
+function noteUnparsed(raw) {
+  const bytes = Buffer.from(raw);
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    appendFileSync(join(STATE_DIR, "unparsed.log"), `${new Date().toISOString()} length=${bytes.length} first=${bytes.subarray(0, 4).toString("hex")}\n`);
+  } catch { /* the line is for whoever debugs; the answer does not depend on it */ }
 }
 
 function readState() {
@@ -494,6 +503,9 @@ function gitSetup(command) {
 const LOOK = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "which", "whereis", "echo", "printf", "env", "date", "uname", "whoami", "file", "stat", "tree", "du", "df", "type", "realpath", "basename", "dirname"]);
 const VERSION_ONLY = new Set(["node", "bun", "deno", "python", "python3", "pwsh", "go", "java", "ruby"]);
 const GIT_LOOK = new Set(["status", "log", "diff", "show", "rev-parse", "ls-files"]);
+// DKO-2662: PowerShell's reading commands, in any case. They count only in a command that cannot chain,
+// redirect or run another one inside it.
+const PS_LOOK = new Set(["get-childitem", "get-content", "dir", "select-string", "test-path"]);
 
 /** A command that only looks: every part is a reading program. Anything unsure counts as a change. */
 function readOnly(command) {
@@ -505,6 +517,7 @@ function readOnly(command) {
     if (!cmd) return true;
     if (cmd === "cd") return true;
     if (LOOK.has(cmd)) return true;
+    if (PS_LOOK.has(cmd.toLowerCase())) return !/[|<>;&(){}`\r\n]/.test(command);
     if (cmd === "find") return !rest.some((x) => /^-(delete|exec|execdir|ok|okdir|fprint.*|fls)$/.test(x));
     if (cmd === "command") return rest[0] === "-v";
     if (VERSION_ONLY.has(cmd)) return rest.length === 1 && /^(-v|-V|--version|version)$/.test(rest[0]);
@@ -1177,9 +1190,13 @@ async function blockStack(detail, tool, action, message = stackDeny(detail), rul
 }
 
 let input = {};
+let raw = "";
 try {
-  input = JSON.parse(readFileSync(0, "utf8") || "{}");
+  raw = readFileSync(0, "utf8");
+  // DKO-2662: Cursor on Windows puts a byte order mark before the JSON, and JSON.parse refuses it.
+  input = JSON.parse(raw.replace(/^\uFEFF/, "") || "{}");
 } catch {
+  noteUnparsed(raw);
   out({});
 }
 const event = input.hook_event_name ?? "";
