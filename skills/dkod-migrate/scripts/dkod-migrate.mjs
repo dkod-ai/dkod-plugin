@@ -5591,7 +5591,7 @@ function appKeyRule(f, io) {
   }
   return out;
 }
-function filesDatabaseRule(f, io) {
+function filesDatabaseRule(f, io, path = nodePath) {
   let plan;
   try {
     plan = JSON.parse(f.read(".dkod/files.json") ?? "null") ?? {};
@@ -5599,13 +5599,13 @@ function filesDatabaseRule(f, io) {
     return [];
   }
   const original = typeof plan.original === "string" ? io.realpath(plan.original) ?? plan.original : "";
-  const left = new Set((Array.isArray(plan.excluded?.database) ? plan.excluded.database : []).map((e) => typeof e?.path !== "string" ? "" : e.path.startsWith("/") ? e.path : join13(original, e.path)));
+  const left = new Set((Array.isArray(plan.excluded?.database) ? plan.excluded.database : []).map((e) => typeof e?.path !== "string" ? "" : path.resolve(original, e.path)));
   const out = [];
   for (const u of Array.isArray(plan.upload) ? plan.upload : []) {
     if (typeof u?.from !== "string")
       continue;
     for (const rel of io.walk(u.from, []).filter((p) => !JUNK_FILE.test(p))) {
-      const full = join13(u.from, rel);
+      const full = path.resolve(u.from, rel);
       if (!left.has(full) && isDbFile(full, io))
         out.push(finding("files-database", ".dkod/files.json", null, `${full} is a database file in the upload of ${typeof u.prefix === "string" ? u.prefix : u.from}.`));
     }

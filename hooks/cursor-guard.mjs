@@ -37,7 +37,7 @@
 // Never logs a command: the upload command carries a one-use upload link.
 import { appendFileSync, accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join, normalize } from "node:path";
+import { delimiter, dirname, join, normalize, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const STATE_DIR = join(homedir(), ".cursor", "dkod-hook");
@@ -239,10 +239,10 @@ function noteAsked(conversationId) {
 function dkodFolder(dir) {
   if (!dir) return false;
   if (migrationAt(dir) !== null) return true;
-  const home = norm(homedir());
+  const home = norm(slashed(homedir()));
   for (let folder = norm(dir); folder !== "" && folder !== home; folder = folder.slice(0, Math.max(folder.lastIndexOf("/"), 0))) {
     if (/^dk-/.test(folder.slice(folder.lastIndexOf("/") + 1))) return true;
-    if (["dkod.yaml", "dkod.yml", ".dkod"].some((name) => existsSync(join("/", folder, name)))) return true;
+    if (["dkod.yaml", "dkod.yml", ".dkod"].some((name) => existsSync(join(/^[A-Z]:/.test(folder) ? "" : "/", folder, name)))) return true;
   }
   return false;
 }
@@ -560,7 +560,7 @@ function migrationAt(dir) {
   const read = (folder) => {
     try {
       const rec = JSON.parse(readFileSync(join(folder, ".dkod", "migration.json"), "utf8"));
-      const original = typeof rec?.original === "string" ? rec.original.replace(/\/+$/, "") : "";
+      const original = typeof rec?.original === "string" ? slashed(rec.original).replace(/\/+$/, "") : "";
       return original || null;
     } catch {
       return null;
@@ -609,7 +609,7 @@ function writesSql(dir, command) {
     }
     for (const f of files) {
       try {
-        if (SQL_WRITE.test(readFileSync(f.startsWith("/") ? f : join(String(dir), f), "utf8"))) return true;
+        if (SQL_WRITE.test(readFileSync(at(String(dir), f), "utf8"))) return true;
       } catch {
         /* an unreadable file is not SQL we can see */
       }
@@ -636,10 +636,16 @@ function norm(p) {
   return (String(p).startsWith("/") ? "/" : "") + parts.join("/");
 }
 
+/** Windows paths in one form, `C:/x` for `C:\x`, `/C:/x` (Cursor) and `/c/x` (Git Bash); elsewhere a path is left as it is. */
+const slashed = (p) =>
+  PLATFORM === "win32"
+    ? String(p).replace(/^\/([a-z]):?(?:[\\/]|$)/i, "$1:/").replace(/^[a-z]:/i, (drive) => drive.toUpperCase()).replaceAll("\\", "/")
+    : p;
+
 const inside = (folder, p) => {
   if (typeof p !== "string") return false;
-  const dir = norm(folder) || "/";
-  const path = norm(p);
+  const dir = norm(slashed(folder)) || "/";
+  const path = norm(slashed(p));
   return dir === "/" ? path.startsWith("/") : path === dir || path.startsWith(dir + "/");
 };
 const insideAt = inside;
@@ -659,10 +665,16 @@ const recordDeny = () =>
 /** The folder the event works in. */
 function workDir(input) {
   const cwd = input.cwd ?? (Array.isArray(input.workspace_roots) ? input.workspace_roots[0] : null);
-  return typeof cwd === "string" ? cwd : "";
+  return typeof cwd === "string" ? slashed(cwd) : "";
 }
 
-const at = (dir, w) => (w.startsWith("/") ? w : join(dir, w));
+// DKO-4643: drive (C:\) and UNC paths are absolute on Windows; a rooted `\x` takes the folder's drive.
+// Elsewhere an absolute path stays as written: `..` after a symlink is the link target's parent.
+const at = (dir, w) => {
+  if (PLATFORM !== "win32") return w.startsWith("/") ? w : posix.join(dir, w);
+  const [from, to] = [slashed(dir), slashed(w)];
+  return slashed(win32.isAbsolute(to) ? win32.resolve(from, to) : win32.join(from, to));
+};
 
 /** Programs whose arguments name files they change, and the words that make an installer write. */
 const WRITERS = new Set(["cp", "mv", "tee", "touch", "mkdir", "rm", "rmdir", "ln", "install", "rsync", "truncate", "chmod", "chown", "dd", "sed", "unzip", "tar", "ditto"]);
@@ -1333,7 +1345,7 @@ if (event === "stop") {
     // 2026-11-16 (gBall): a long run used up the 3 nudges and the agent stopped mid-migration. A stop after real
     // work (a command, a tool, an edit since the last nudge) is nudged again, up to KEEP_CAP in a row.
     const worked = (rec.workedAt ?? 0) > (rec.nudgedAt ?? 0);
-    if ((loops < KEEP_LIMIT || (worked && loops < KEEP_CAP)) && migrationAt(root) !== null && !asksBuilder(facts.lastText) && dkodToolsHere(input.transcript_path) !== false) {
+    if ((loops < KEEP_LIMIT || (worked && loops < KEEP_CAP)) && migrationAt(root && slashed(root)) !== null && !asksBuilder(facts.lastText) && dkodToolsHere(input.transcript_path) !== false) {
       noteChat(chat, "nudgedAt");
       out({ followup_message: KEEP_GOING });
     }
