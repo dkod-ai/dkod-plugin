@@ -14,7 +14,7 @@
 // same folder always gives the same sha256. The upload URL is a signed credential: never printed.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -246,6 +246,7 @@ function checkUrl(raw) {
 const NO_PUT = "refused: use --ticket <upload_ticket> from dkoder.source.target; an upload URL, --args and stdin are not accepted";
 const BAD_TICKET = "refused: the upload ticket is not valid; call dkoder.source.target again";
 const EXPIRED = "upload failed: the upload ticket expired or was already used. Call dkoder.source.target again for a new one, then run put with the new --ticket.";
+const RETRY = "The archive was not deleted. Call dkoder.source.target again, retry put with the same file and new --ticket, then use the new slot for dkoder.source.done.";
 const BAD_ARGS = "refused: put_args must be single-quoted words, the URL first";
 
 /** The words of a put_args string: each one in single quotes, split by spaces. Never echoes the input. */
@@ -277,14 +278,55 @@ async function tradeTicket(ticket) {
   } catch {
     fail("upload failed: could not connect");
   }
-  if (res.status === 404 || res.status === 410) fail(EXPIRED);
+  if (res.status === 404 || res.status === 410) {
+    const code = (await res.json().catch(() => null))?.error_code;
+    if (res.status === 404 && code === "ticket_invalid") fail(`upload failed: ticket_invalid: invalid upload ticket. ${RETRY}`);
+    if (res.status === 410 && code === "ticket_used") fail(`upload failed: ticket_used: upload ticket already exchanged. ${RETRY}`);
+    if (res.status === 410 && code === "ticket_expired") fail(`upload failed: ticket_expired: upload ticket expired. ${RETRY}`);
+    fail(EXPIRED);
+  }
   if (res.status !== 200) fail(`upload failed: HTTP ${res.status}`);
   let text;
   try { text = await res.text(); } catch { fail("upload failed: could not connect"); }
   return splitPutArgs(text);
 }
 
-async function put(file, url, headerArgs) {
+function sameArchive(a, b) {
+  return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
+    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function openArchive(file, original) {
+  if (!sameArchive(original, lstatSync(file, { bigint: true }))) fail("archive changed");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (!sameArchive(original, fstatSync(fd, { bigint: true }))) fail("archive changed");
+    return fd;
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+}
+
+// Best effort: Node has no atomic unlink-if-unchanged. Keep the final path check next to unlink.
+function removeUploaded(file, original, body) {
+  const fd = openArchive(file, original);
+  try {
+    const chunk = Buffer.alloc(65536);
+    let offset = 0;
+    while (offset <= body.length) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, body.length + 1 - offset), offset);
+      if (!n) break;
+      if (!chunk.subarray(0, n).equals(body.subarray(offset, offset + n))) fail("archive changed");
+      offset += n;
+    }
+    if (offset !== body.length) fail("archive changed");
+  } finally { closeSync(fd); }
+  if (!sameArchive(original, lstatSync(file, { bigint: true }))) fail("archive changed");
+  unlinkSync(file);
+}
+
+async function put(file, original, body, url, headerArgs) {
   checkUrl(url);
   const headers = new Headers();
   for (const arg of headerArgs) {
@@ -292,21 +334,21 @@ async function put(file, url, headerArgs) {
     const name = at > 0 ? arg.slice(0, at).trim() : "";
     if (name === "") fail('bad header argument (expected "Name: value")');
     if (name.toLowerCase() === "content-length") continue;
-    try { headers.append(name, arg.slice(at + 1).trim()); } catch { fail(`bad header: ${name}`); }
+    try { headers.append(name, arg.slice(at + 1).trim()); } catch { fail("bad header name or value"); }
   }
-  let body;
-  try { body = readFileSync(file); } catch { fail(`cannot read ${file}`); }
   let res;
   try {
     res = await fetch(url, { method: "PUT", headers, body, redirect: "manual" });
-    await res.arrayBuffer();
+    await res.body?.cancel().catch(() => {});
   } catch {
     fail("upload failed: could not connect");
   }
-  // A 403 from S3 means the presigned link no longer works: it expired, or it was used.
-  if (res.status === 403) fail(EXPIRED);
+  if (res.status === 403) fail(`upload failed: storage rejected the upload (HTTP 403). ${RETRY}`);
   if (res.status < 200 || res.status > 299) fail(`upload failed: HTTP ${res.status}`);
-  unlinkSync(file);
+  try { removeUploaded(file, original, body); } catch {
+    process.stderr.write("Upload succeeded. The archive changed or could not be removed. Do not upload again.\n");
+    return `{"ok":true,"status":${res.status}}`;
+  }
   const dir = dirname(resolve(file));
   if (basename(dir).startsWith("dkod-src-")) {
     try { rmdirSync(dir); } catch { /* not empty: keep it */ }
@@ -321,8 +363,14 @@ async function main(argv) {
   if (cmd === "pack" && rest.length <= 1) return pack(rest[0] ?? ".");
   if (cmd === "put" && rest.length >= 1) {
     if (rest.length !== 3 || rest[1] !== "--ticket") fail(NO_PUT);
+    let original, body;
+    try {
+      original = lstatSync(rest[0], { bigint: true });
+      const fd = openArchive(rest[0], original);
+      try { body = readFileSync(fd); } finally { closeSync(fd); }
+    } catch { fail(`cannot read ${rest[0]}`); }
     const words = await tradeTicket(rest[2]);
-    return put(rest[0], words[0], words.slice(1));
+    return put(rest[0], original, body, words[0], words.slice(1));
   }
   fail(USAGE);
 }
