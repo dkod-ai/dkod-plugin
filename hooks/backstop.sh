@@ -239,11 +239,27 @@ case "$tool" in
     while [ ! -d "$dir" ] && [ "$dir" != "/" ]; do dir=$(dirname -- "$dir"); done
     in_scope "$dir" || exit 0
     pk="PRIV""ATE KEY"
-    if printf '%s' "$input" | grep -Eq -- "-----BEGIN [A-Z0-9 ]{0,40}$pk( BLOCK)?-----" ||
-       printf '%s' "$input" | grep -Eq '(^|[^A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9]|$)' ||
-       printf '%s' "$input" | grep -Eq '(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[A-Za-z0-9_-]{20}|sk-ant-[A-Za-z0-9_-]{20}|sk-or-[A-Za-z0-9_-]{20}|sk-proj-[A-Za-z0-9_-]{20}|(sk|rk)_live_[A-Za-z0-9]{16}|xox[abposr]-[A-Za-z0-9-]{10}|AIza[0-9A-Za-z_-]{35})'; then
-      block "${path:-The file} would carry a secret value. Put the NAME of a secret there and resolve it at run time."
-    fi
+    # Keep the decision independent of optional grep offset support. Never echo a match or path.
+    check_secret() {
+      printf '%s' "$input" | grep -Eq -- "$2" || return 0
+      # The ID and token patterns also consume a leading delimiter. Count bytes from one.
+      pos=$(printf '%s' "$input" | LC_ALL=C grep -Ebo -- "$2" 2>/dev/null |
+        LC_ALL=C awk -v family="$1" '/^[0-9]+:/ {
+          start = index($0, ":") + 1
+          delimiter = family != "private key header" && substr($0, start, 1) !~ /[A-Za-z0-9]/
+          printf "%.0f", ($0 + 0) + 1 + delimiter
+          exit
+        }')
+      where=""
+      case "$pos" in
+        ""|*[!0-9]*) ;;
+        *) where=" at request byte $pos" ;;
+      esac
+      block "Secret pattern: $1$where. Put the NAME of a secret there and resolve it at run time."
+    }
+    check_secret "private key header" "-----BEGIN [A-Z0-9 ]{0,40}$pk( BLOCK)?-----"
+    check_secret "AWS access key ID" '(^|[^A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9]|$)'
+    check_secret "vendor token" '(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50}|glpat-[A-Za-z0-9_-]{20}|sk-ant-[A-Za-z0-9_-]{20}|sk-or-[A-Za-z0-9_-]{20}|sk-proj-[A-Za-z0-9_-]{20}|(sk|rk)_live_[A-Za-z0-9]{16}|xox[abposr]-[A-Za-z0-9-]{10}|AIza[0-9A-Za-z_-]{35})'
     ;;
 esac
 exit 0
