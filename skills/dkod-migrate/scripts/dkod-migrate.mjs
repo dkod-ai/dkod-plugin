@@ -2422,6 +2422,425 @@ function localStoreProblems(sources, read) {
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 
+var REMOVED_SECRET = "DKOD_REMOVED_SECRET";
+var ASSIGNMENT_RE = /^[\s\-*]*(?:(?:export|ENV|ARG|const|let|var|readonly|private|public|static|final)\s+)*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_<>[\]|]*[ \t]*)?[:=](.*)$/;
+function normaliseKey(key) {
+  return key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/[.-]/g, "_").toLowerCase();
+}
+function looksLikeReference(value) {
+  const v = value.trim().replace(/^["'`]/, "").replace(/["'`],?;?$/, "").trim();
+  if (v === "" || v === "null" || v === "~" || v === "true" || v === "false" || v === "{}" || v === "[]")
+    return true;
+  if (v.includes(REMOVED_SECRET))
+    return true;
+  if (v === "|" || v === ">" || v === "|-" || v === ">-")
+    return true;
+  if (/^\{\{[^}]*\}\}$/.test(v))
+    return true;
+  if (/\$\{[^}]*\}/.test(v) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(v) || v.startsWith("$("))
+    return true;
+  if (/^%\([^)]*\)s$/.test(v))
+    return true;
+  if (/(process|Bun|Deno|import\.meta)\.env\b/.test(v) || v.includes("env[") || /\bos\.environ\b/.test(v) || /\bgetenv\b/i.test(v))
+    return true;
+  if (/\bsecretKeyRef\b|\bvalueFrom\b|\bexternalSecret\b/.test(v))
+    return true;
+  if (/^<[^<>]+>$/.test(v))
+    return true;
+  return false;
+}
+function nameWords(name) {
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z])([A-Z][a-z])/g, "$1_$2").toLowerCase().split(/[_.-]/).filter((w) => w !== "");
+}
+var SECRET_LAST_WORDS = new Set(["secret", "token", "apikey", "credential", "credentials"]);
+var PASSWORD_WORDS = new Set(["password", "passwd", "pwd", "pass", "passphrase"]);
+var KEY_QUALIFIERS = new Set(["api", "private", "secret", "access", "signing", "encryption", "master", "client"]);
+var DESCRIBING_LAST_WORDS = new Set([
+  "id",
+  "ids",
+  "hash",
+  "ref",
+  "refs",
+  "name",
+  "names",
+  "path",
+  "paths",
+  "url",
+  "uri",
+  "file",
+  "dir",
+  "enc",
+  "encrypted",
+  "count",
+  "kind",
+  "type",
+  "header",
+  "headers",
+  "state",
+  "scope",
+  "scopes",
+  "label",
+  "prefix",
+  "length",
+  "len",
+  "env",
+  "var",
+  "field",
+  "tag",
+  "version",
+  "digest",
+  "ttl",
+  "expiry",
+  "expires",
+  "at"
+]);
+function secretNameKind(name) {
+  const words = nameWords(name);
+  const last = words.at(-1);
+  if (last === undefined || DESCRIBING_LAST_WORDS.has(last))
+    return null;
+  if (words.join("_").endsWith("key_name"))
+    return null;
+  if (words.length === 1 && last === "pass")
+    return "secret";
+  if (PASSWORD_WORDS.has(last))
+    return "password";
+  if (SECRET_LAST_WORDS.has(last))
+    return "secret";
+  if (last === "base" && words.at(-2) === "key" && words.at(-3) === "secret")
+    return "secret";
+  if (last !== "key" || words.length < 2)
+    return null;
+  return KEY_QUALIFIERS.has(words.at(-2)) ? "secret" : "any_key";
+}
+function isSecretName(name) {
+  return secretNameKind(name) !== null;
+}
+function isFakeValue(value) {
+  return /example/i.test(value) || /^(.)\1*$/.test(value) || /x{8}/i.test(value);
+}
+function entropy(value) {
+  const counts = new Map;
+  for (const ch of value)
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const n of counts.values()) {
+    const p = n / value.length;
+    bits -= p * Math.log2(p);
+  }
+  return bits;
+}
+function charClasses(value) {
+  return [/[a-z]/, /[A-Z]/, /[0-9]/, /[^A-Za-z0-9]/].filter((re) => re.test(value)).length;
+}
+var TIER_B_PLACEHOLDER = /test|example|sample|placeholder|dummy|fake|changeme|change_me|your|xxx|redacted|secret-value|todo|<|>|\.\.\./i;
+var DEFAULT_PASSWORD = /^(password|passwd|secret|admin|root|postgres|mysql|redis|guest|default|changeit)$/i;
+function looksRandom(value) {
+  if (/^[0-9a-fA-F]+$/.test(value))
+    return value.length >= 16 && entropy(value) >= 3;
+  return entropy(value) >= 3.5 && charClasses(value) >= 2;
+}
+function notSecretShape(value) {
+  if (value.includes(REMOVED_SECRET) || looksLikeReference(value))
+    return true;
+  if (/^(\/|\.\/|\.\.\/|~\/)/.test(value) || /\.[a-z0-9]{1,5}$/.test(value))
+    return true;
+  if (value.includes("://"))
+    return true;
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[\w.-]+$/.test(value))
+    return true;
+  if (/\d\.\d/.test(value) || /sha256:/i.test(value))
+    return true;
+  if (/\$\{|\$\(|\{\{|process\.env|os\.environ|import\.meta\.env|%/.test(value))
+    return true;
+  return TIER_B_PLACEHOLDER.test(value);
+}
+var IDENTIFIER_PART = "(?:[a-z]+(?:[0-9]+[a-z]*)?|[0-9]+[a-z]*)";
+var CAMEL_PART = "[a-z]+[0-9]*(?:[A-Z][a-z]+[0-9]*)*";
+var DOTTED_CAMEL_KEY = new RegExp(`^${CAMEL_PART}(?:\\.${CAMEL_PART})+$`);
+var CAMEL_KEY = new RegExp(`^${CAMEL_PART}$`);
+var IDENTIFIER_VALUE = new RegExp(`^${IDENTIFIER_PART}(?:[._/-]${IDENTIFIER_PART})*$`);
+var COLON_KEY = new RegExp(`^${IDENTIFIER_PART}(?:[._/:-]${IDENTIFIER_PART})*$`);
+var WORD_PART = "[A-Za-z][a-z]+(?:[A-Z][a-z]+)*[0-9]*";
+var WORDS_KEY = new RegExp(`^${WORD_PART}(?:[._/:-]${WORD_PART})*$`);
+function looksLikeSecretLiteral(value, kind) {
+  const password = kind === "password";
+  if (value.length < (password ? 8 : 16) || /\s/.test(value))
+    return false;
+  if (notSecretShape(value))
+    return false;
+  if (password)
+    return !DEFAULT_PASSWORD.test(value) && !/^\p{Lu}\p{Ll}+$/u.test(value) && !(/^[\p{L}\p{M}-]+$/u.test(value) && /[^\x00-\x7F]/.test(value));
+  if (/^[A-Z][A-Z0-9_]+$/.test(value))
+    return false;
+  if (/\\[pPdDwWsSbB]|\(\?[:<=!]/.test(value))
+    return false;
+  if (kind === "any_key" && DOTTED_CAMEL_KEY.test(value))
+    return false;
+  if (kind === "any_key" && CAMEL_KEY.test(value))
+    return false;
+  if (kind === "any_key" && COLON_KEY.test(value.replace(/:$/, "")) && !/pass|pwd|secret|token/i.test(value))
+    return false;
+  if (kind === "any_key" && WORDS_KEY.test(value) && !/pass|pwd|secret|token/i.test(value))
+    return false;
+  if (IDENTIFIER_VALUE.test(value))
+    return false;
+  return looksRandom(value);
+}
+var TEST_OR_DOC_DIR = /(^|\/)(test|tests|__tests__|spec|specs|fixtures?|testdata|examples?|docs?)\//i;
+var TEST_OR_DOC_FILE = /\.(test|spec)\.[a-z]+$|_test\.(go|py|rs)$|\.(md|mdx|txt|rst)$/i;
+function isTestOrDocPath(path) {
+  return TEST_OR_DOC_DIR.test(path) || TEST_OR_DOC_FILE.test(path);
+}
+var PEM_LABEL = "PRIV" + "ATE KEY";
+var PEM_BEGIN_RE = new RegExp(`-----BEGIN ([A-Z0-9 ]{0,40})${PEM_LABEL}( BLOCK)?-----`, "g");
+var PEM_BODY_RE = /(?:[A-Za-z0-9+/=\s]|\\[nr]){40,}/y;
+var hasDigit = (v) => /\d/.test(v);
+var VALUE_PATTERNS = [
+  { rule: "aws_access_key_id", re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
+  { rule: "github_token", re: /\bgh[pousr]_[A-Za-z0-9]{36,255}/g },
+  { rule: "github_token", re: /\bgithub_pat_[A-Za-z0-9_]{50,255}/g },
+  { rule: "gitlab_token", re: /\bglpat-[A-Za-z0-9_-]{20,}/g },
+  { rule: "anthropic_key", re: /\bsk-ant-[A-Za-z0-9_-]{20,}/g },
+  { rule: "openrouter_key", re: /\bsk-or-[A-Za-z0-9_-]{20,}/g },
+  { rule: "openai_key", re: /\bsk-proj-[A-Za-z0-9_-]{20,}/g },
+  { rule: "openai_key", re: /\bsk-[A-Za-z0-9_-]{20,}/g, accept: hasDigit },
+  { rule: "xai_key", re: /\bxai-[A-Za-z0-9]{20,}/g },
+  { rule: "groq_key", re: /\bgsk_[A-Za-z0-9]{20,}/g },
+  { rule: "huggingface_token", re: /\bhf_[A-Za-z0-9]{30,}/g },
+  { rule: "npm_token", re: /\bnpm_[A-Za-z0-9]{36}(?![A-Za-z0-9])/g },
+  { rule: "pypi_token", re: /\bpypi-[A-Za-z0-9_-]{50,}/g },
+  { rule: "sendgrid_key", re: /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
+  { rule: "shopify_token", re: /\bshp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}(?![a-fA-F0-9])/g },
+  { rule: "aws_secret_access_key", re: /aws_secret_access_key["']?[ \t]*[:=][ \t]*["']?([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])/dgi, group: 1 },
+  { rule: "stripe_key", re: /\b(?:sk|rk)_live_[A-Za-z0-9]{16,}/g },
+  { rule: "slack_token", re: /\bxox[abposr]-[A-Za-z0-9-]{10,}/g },
+  { rule: "google_api_key", re: /\bAIza[0-9A-Za-z_-]{35}/g },
+  { rule: "jwt", re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g },
+  { rule: "registry_auth", re: /:_(?:authToken|auth|password)[ \t]*=[ \t]*"?([^\s"#;]+)/dg, group: 1 },
+  { rule: "db_url_password", re: /:\/\/[^\s:@/'"`]+:([^\s@/'"`]+)@/dg, group: 1 }
+];
+var TEST_PATH_RE = /(^|\/)(test|tests|__tests__|spec|specs|fixtures?|testdata)\/|\.(test|spec)\.[a-z]+$|_test\.(go|py|rs)$/i;
+var PUBLIC_TEST_VECTORS = new Set([
+  "12345678901234567890",
+  "12345678901234567890123456789012",
+  "1234567890123456789012345678901234567890123456789012345678901234",
+  "3132333435363738393031323334353637383930",
+  "3132333435363738393031323334353637383930313233343536373839303132",
+  "31323334353637383930313233343536373839303132333435363738393031323334353637383930313233343536373839303132333435363738393031323334",
+  "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+  "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA",
+  "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA"
+]);
+var FAKE_HOST_RE = /^(?:localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|\[::1\]|(?:[a-z0-9-]+\.)*(?:example\.(?:com|net|org)|example|test|invalid|localhost))(?=[:/?#\s'"`]|$)/i;
+var AWS_SECRET_RE = /(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])/g;
+var AWS_PAIR_WINDOW = 400;
+var awsSecretShaped = (v) => /^[A-Za-z0-9/+=]{40}$/.test(v) && /[a-z]/.test(v) && /[A-Z]/.test(v) && /[0-9/+]/.test(v);
+var DOCKER_AUTH_RE = /"auth"[ \t]*:[ \t]*"([A-Za-z0-9+/=]{8,})"/dg;
+var INLINE_ASSIGNMENT_RE = /(?<![A-Za-z0-9_.$-])["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*(?::[ \t]*[A-Za-z_][A-Za-z0-9_<>[\]|]*[ \t]*)?[:=][ \t]*/g;
+var LINE_START_PREFIX = /^[\s\-*]*(?:(?:export|ENV|ARG)\s+)*$/;
+var BEARER_RE = /\bBearer[ \t]+([A-Za-z0-9._~+/-]{20,}=*)/dg;
+var QUOTED = {
+  '"': /^"((?:\\.|[^"\\\n])*)"/,
+  "'": /^'((?:\\.|[^'\\\n])*)'/,
+  "`": /^`((?:\\.|[^`\\\n])*)`/
+};
+var ASSIGNMENT_LINE_CAP = 20 * 1024;
+function basename(path) {
+  return (path.split("/").pop() ?? path).toLowerCase();
+}
+function isConfigFile(path) {
+  const base = basename(path);
+  if (base === "dockerfile" || base.startsWith("dockerfile.") || base.startsWith(".env") || base.endsWith(".env"))
+    return true;
+  if ([".npmrc", ".yarnrc", ".yarnrc.yml", ".pypirc", ".netrc", "_netrc", ".dev.vars", ".flaskenv", ".pgpass", ".my.cnf"].includes(base))
+    return true;
+  return /\.(ya?ml|properties|ini|cfg|conf|toml|env|envrc|example|sample|template|tfvars|vars)$/.test(base);
+}
+function lineStarts(content) {
+  const starts = [0];
+  for (let i = 0;i < content.length; i += 1)
+    if (content.charCodeAt(i) === 10)
+      starts.push(i + 1);
+  return starts;
+}
+function lineOf(starts, offset) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = lo + hi + 1 >> 1;
+    if (starts[mid] <= offset)
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  return lo + 1;
+}
+function pemHits(content) {
+  const out = [];
+  PEM_BEGIN_RE.lastIndex = 0;
+  for (let m = PEM_BEGIN_RE.exec(content);m; m = PEM_BEGIN_RE.exec(content)) {
+    const start = m.index;
+    const after = start + m[0].length;
+    const endMarker = `-----END ${m[1] ?? ""}${PEM_LABEL}${m[2] ?? ""}-----`;
+    const endAt = content.indexOf(endMarker, after);
+    if (endAt >= 0) {
+      if ((content.slice(after, endAt).match(/[A-Za-z0-9+/]/g)?.length ?? 0) >= 32)
+        out.push({ start, end: endAt + endMarker.length });
+      PEM_BEGIN_RE.lastIndex = endAt + endMarker.length;
+      continue;
+    }
+    PEM_BODY_RE.lastIndex = after;
+    const body = PEM_BODY_RE.exec(content);
+    if (body && (body[0].match(/[A-Za-z0-9+/]/g)?.length ?? 0) >= 32)
+      out.push({ start, end: after + body[0].length });
+  }
+  return out;
+}
+function literalOf(rhs, config) {
+  const quote = QUOTED[rhs[0] ?? ""];
+  if (quote) {
+    const quoted = quote.exec(rhs);
+    if (!quoted)
+      return null;
+    if (rhs[0] === "`" && quoted[1].includes("${"))
+      return null;
+    return { value: quoted[1], offset: 1 };
+  }
+  if (!config)
+    return null;
+  const bare = /^[^\s#;,]+/.exec(rhs);
+  return bare ? { value: bare[0], offset: 0 } : null;
+}
+function detectSecrets(path, content) {
+  const starts = lineStarts(content);
+  const lines = content.split(`
+`);
+  const raw = [];
+  const nameOnLine = (index) => {
+    const text = (lines[index] ?? "").slice(0, ASSIGNMENT_LINE_CAP).replace(/\r$/, "");
+    const m = ASSIGNMENT_RE.exec(text);
+    if (!m)
+      return null;
+    return isSecretName(m[1]) ? m[1] : null;
+  };
+  const nameAt = (offset) => nameOnLine(lineOf(starts, offset) - 1);
+  for (const span of pemHits(content))
+    raw.push({ rule: "private_key", name: nameAt(span.start), ...span });
+  const testFile = TEST_PATH_RE.test(path);
+  const awsIds = [];
+  for (const p of VALUE_PATTERNS) {
+    p.re.lastIndex = 0;
+    for (let m = p.re.exec(content);m; m = p.re.exec(content)) {
+      const value = m[p.group ?? 0] ?? "";
+      if (value === "" || value.includes(REMOVED_SECRET) || isFakeValue(value))
+        continue;
+      if (p.accept && !p.accept(value))
+        continue;
+      if (p.rule === "db_url_password" && value.length < 6)
+        continue;
+      if (p.rule === "db_url_password" && testFile && FAKE_HOST_RE.test(content.slice(m.index + m[0].length, m.index + m[0].length + 256)))
+        continue;
+      if ((p.rule === "db_url_password" || p.rule === "registry_auth") && (looksLikeReference(value) || /%s|\{\{|^\$/.test(value) || /^(password|pass|secret|changeme)$/i.test(value)))
+        continue;
+      const start = p.group ? m.indices?.[p.group]?.[0] ?? -1 : m.index;
+      if (start < 0)
+        continue;
+      raw.push({ rule: p.rule, name: nameAt(start), start, end: start + value.length });
+      if (p.rule === "aws_access_key_id")
+        awsIds.push({ start, end: start + value.length });
+    }
+  }
+  for (const id of awsIds) {
+    const from = Math.max(0, id.start - AWS_PAIR_WINDOW);
+    const window = content.slice(from, Math.min(content.length, id.end + AWS_PAIR_WINDOW));
+    AWS_SECRET_RE.lastIndex = 0;
+    for (let m = AWS_SECRET_RE.exec(window);m; m = AWS_SECRET_RE.exec(window)) {
+      if (!awsSecretShaped(m[0]) || isFakeValue(m[0]))
+        continue;
+      const start = from + m.index;
+      raw.push({ rule: "aws_secret_access_key", name: nameAt(start), start, end: start + 40 });
+    }
+  }
+  const base = basename(path);
+  if (base === ".netrc" || base === "_netrc") {
+    const re = /\bpassword[ \t]+([^\s]+)/dg;
+    for (let m = re.exec(content);m; m = re.exec(content)) {
+      const start = m.indices?.[1]?.[0] ?? -1;
+      if (start >= 0 && !m[1].includes(REMOVED_SECRET) && !isFakeValue(m[1]))
+        raw.push({ rule: "netrc_password", name: null, start, end: start + m[1].length });
+    }
+  }
+  if (base === "config.json" && content.includes('"auths"')) {
+    DOCKER_AUTH_RE.lastIndex = 0;
+    for (let m = DOCKER_AUTH_RE.exec(content);m; m = DOCKER_AUTH_RE.exec(content)) {
+      const start = m.indices?.[1]?.[0] ?? -1;
+      if (start >= 0 && !isFakeValue(m[1]))
+        raw.push({ rule: "registry_auth", name: null, start, end: start + m[1].length });
+    }
+  }
+  const config = isConfigFile(path);
+  const tierB = !isTestOrDocPath(path) && !SEALED_SECRET_RE.test(content);
+  for (let i = 0;i < lines.length; i += 1) {
+    const line = lines[i].slice(0, ASSIGNMENT_LINE_CAP).replace(/\r$/, "");
+    const isComment = /^\s*(#|\/\/|\/\*|\*)/.test(line);
+    INLINE_ASSIGNMENT_RE.lastIndex = 0;
+    for (let m = INLINE_ASSIGNMENT_RE.exec(line);m; m = INLINE_ASSIGNMENT_RE.exec(line)) {
+      const name = m[1];
+      const rhsAt = m.index + m[0].length;
+      const lineAssignment = config && LINE_START_PREFIX.test(line.slice(0, m.index));
+      const literal = literalOf(line.slice(rhsAt), lineAssignment);
+      if (!literal)
+        continue;
+      const at = rhsAt + literal.offset;
+      INLINE_ASSIGNMENT_RE.lastIndex = Math.max(INLINE_ASSIGNMENT_RE.lastIndex, at + literal.value.length);
+      const span = { start: starts[i] + at, end: starts[i] + at + literal.value.length };
+      if (/aws.*secret/.test(normaliseKey(name)) && awsSecretShaped(literal.value) && !isFakeValue(literal.value)) {
+        raw.push({ rule: "aws_secret_access_key", name: isSecretName(name) ? name : null, ...span });
+        continue;
+      }
+      const kind = tierB && !isComment ? secretNameKind(name) : null;
+      if (kind === null || !looksLikeSecretLiteral(literal.value, kind))
+        continue;
+      raw.push({ rule: "secret_assignment", name, ...span });
+    }
+    if (!tierB || isComment)
+      continue;
+    BEARER_RE.lastIndex = 0;
+    for (let m = BEARER_RE.exec(line);m; m = BEARER_RE.exec(line)) {
+      const token = m[1];
+      const at = m.indices?.[1]?.[0] ?? -1;
+      if (at < 0 || notSecretShape(token) || !looksRandom(token.replace(/=+$/, "")))
+        continue;
+      raw.push({ rule: "bearer_token", name: null, start: starts[i] + at, end: starts[i] + at + token.length });
+    }
+  }
+  raw.sort((a, b) => a.start - b.start || b.end - a.end);
+  const out = [];
+  let reached = -1;
+  for (const hit of raw) {
+    if (hit.start < reached)
+      continue;
+    out.push({ ...hit, line: lineOf(starts, hit.start) });
+    reached = hit.end;
+  }
+  return out;
+}
+function scrubContent(path, content) {
+  const hits = detectSecrets(path, content);
+  if (hits.length === 0)
+    return { content, hits };
+  let out = "";
+  let at = 0;
+  for (const hit of hits) {
+    out += content.slice(at, hit.start) + REMOVED_SECRET;
+    at = hit.end;
+  }
+  out += content.slice(at);
+  return { content: out, hits };
+}
+var SEALED_SECRET_RE = /^kind:[ \t]*SealedSecret[ \t]*$/m;
+
 import { spawnSync } from "node:child_process";
 var join3 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var numbers = (text) => (text ?? "").split(/[\s,]+/).filter((s) => /^[0-9]+$/.test(s)).map(Number);
@@ -2532,6 +2951,7 @@ async function stopServersCommand(args, io) {
 var join4 = (dir, name) => dir.endsWith("/") ? `${dir}${name}` : `${dir}/${name}`;
 var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 var START_WAIT_MS = 60000;
+var STDERR_LIMIT = 8000;
 function envFileValues(text) {
   const out = {};
   for (const raw of (text ?? "").split(`
@@ -2542,7 +2962,8 @@ function envFileValues(text) {
     let v = m[2];
     if (v.startsWith('"') && v.endsWith('"') && v.length >= 2 || v.startsWith("'") && v.endsWith("'") && v.length >= 2)
       v = v.slice(1, -1);
-    out[m[1]] = v;
+    const key = m[1];
+    out[process.platform === "win32" ? key.toUpperCase() : key] = v;
   }
   return out;
 }
@@ -2630,7 +3051,7 @@ createServer(async (req, res) => {
   res.end(body);
 }).listen(Number(process.env.PORT || "3000"), "127.0.0.1");
 `;
-var NO_START = 'no start command: a bun or Node app needs a "start" script in package.json; a Python app needs pyproject.toml or requirements.txt and a FastAPI or Starlette app (`app = FastAPI()`), started with uvicorn; a static nginx app needs its built output (dist/index.html) to serve. Or pass --start "<command>" that serves on $PORT.';
+var NO_START = 'no start command: a bun or Node app needs a "start" script in package.json; a Python app needs pyproject.toml or requirements.txt and a FastAPI or Starlette app (`app = FastAPI()`), started with uvicorn; a static nginx app needs its built output (dist/index.html) to serve. Or pass --start "<command>" that serves on the assigned PORT ($PORT on POSIX, %PORT% in cmd.exe).';
 var PY_SKIP = [".venv", "venv", "node_modules", ".git", "__pycache__", ".dkod", "tests", "test", "dist", "build"];
 var ASGI_APP = /^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*(?:fastapi\.|starlette\.applications\.)?(?:FastAPI|Starlette)\(/m;
 var UVICORN_TARGET = /\buvicorn\b[^\n]*?["'\s]([A-Za-z_][\w.]*:[A-Za-z_]\w*)\b/;
@@ -2652,11 +3073,13 @@ function asgiTarget(dir, io) {
   }
   return null;
 }
-function startCommand(dir, io, override) {
-  if (override !== undefined && override.trim() !== "")
-    return { stack: "custom", cmd: "sh", args: ["-c", override], label: override };
+function startCommand(dir, io, override, platform = process.platform) {
+  const windows = platform === "win32";
+  if (override !== undefined && override.trim() !== "") {
+    return windows ? { stack: "custom", cmd: "cmd.exe", args: ["/d", "/s", "/c", `"${override}"`], windowsVerbatimArguments: true, override } : { stack: "custom", cmd: "sh", args: ["-c", override], override };
+  }
   if (startScript(dir, io) !== null)
-    return { stack: "bun", cmd: "bun", args: ["run", "start"], label: "bun run start" };
+    return { stack: "bun", cmd: "bun", args: ["run", "start"] };
   if (staticApp(dir, io)) {
     const out = staticOutputDir(dir, io);
     if (out !== null) {
@@ -2664,7 +3087,7 @@ function startCommand(dir, io, override) {
       const env = { STATIC_DIR: out, SPA_FALLBACK: conf.spaFallback ? "1" : "0" };
       if (conf.healthz !== null)
         Object.assign(env, { HEALTHZ_BODY: conf.healthz.body, HEALTHZ_TYPE: conf.healthz.type });
-      return { stack: "static", cmd: "bun", args: ["-e", STATIC_SERVER], label: "static (nginx)", env };
+      return { stack: "static", cmd: "bun", args: ["-e", STATIC_SERVER], env };
     }
   }
   const pyproject = io.readFile(join4(dir, "pyproject.toml")) !== null;
@@ -2673,40 +3096,76 @@ function startCommand(dir, io, override) {
   const target = asgiTarget(dir, io);
   if (target === null)
     return null;
-  const venv = [".venv/bin/uvicorn", "venv/bin/uvicorn"].find((p) => io.realpath(join4(dir, p)) !== null);
-  const uvicorn = venv ?? (pyproject && io.hasTool("uv") ? "uv run uvicorn" : "python3 -m uvicorn");
-  const label = `${uvicorn} ${target} --host 127.0.0.1 --port $PORT`;
-  return { stack: "python", cmd: "sh", args: ["-c", `exec ${label.replace("$PORT", '"$PORT"')}`], label };
+  const executable = windows ? "Scripts/uvicorn.exe" : "bin/uvicorn";
+  const venv = [".venv", "venv"].map((name) => io.realpath(join4(dir, `${name}/${executable}`))).find((path) => path !== null);
+  const uv = windows ? "uv.exe" : "uv";
+  const args = [...target.split(" "), "--host", "127.0.0.1"];
+  if (venv)
+    return { stack: "python", cmd: venv, args };
+  if (pyproject && io.hasTool(uv))
+    return { stack: "python", cmd: uv, args: ["run", "uvicorn", ...args] };
+  return { stack: "python", cmd: windows ? "python" : "python3", args: ["-m", "uvicorn", ...args] };
 }
-async function startApp(dir, io, start) {
+function startEnvironment(parent, file, flags, port, platform = process.platform) {
+  const entries = [...Object.entries(parent), ...Object.entries(file), ...flags, ["NODE_ENV", "production"], ["PORT", String(port)]];
+  return Object.fromEntries(platform === "win32" ? entries.map(([key, value]) => [key.toUpperCase(), value]) : entries);
+}
+async function startApp(dir, io, start, flags = []) {
   const port = await freePort();
   const base = `http://127.0.0.1:${String(port)}`;
-  const env = {
-    ...process.env,
-    ...envFileValues(io.readFile(join4(dir, ".env.local"))),
-    ...start.env ?? {},
-    NODE_ENV: "production",
-    PORT: String(port)
-  };
-  const child = spawn(start.cmd, start.args, { cwd: dir, env, detached: true, stdio: ["ignore", "ignore", "pipe"] });
+  const local = envFileValues(io.readFile(join4(dir, ".env.local")));
+  const env = startEnvironment(process.env, local, [...flags, ...Object.entries(start.env ?? {})], port);
+  const args = start.stack === "python" ? [...start.args, "--port", String(port)] : start.args;
+  const child = spawn(start.cmd, args, { cwd: dir, env, windowsVerbatimArguments: start.windowsVerbatimArguments, detached: true, stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
-  child.stderr?.on("data", (b) => {
-    if (stderr.length < 8000)
-      stderr += b.toString("utf8");
+  let rolled = false;
+  child.stderr?.setEncoding("utf8").on("data", (chunk) => {
+    stderr += chunk;
+    if (stderr.length > STDERR_LIMIT) {
+      rolled = true;
+      stderr = stderr.slice(-STDERR_LIMIT);
+    }
   });
   let exited = false;
-  child.on("exit", () => {
+  let status = "";
+  child.once("exit", (code, sig) => {
     exited = true;
+    status = code === null ? `signal ${String(sig)}` : `exit code ${String(code)}`;
   });
-  child.on("error", () => {
+  child.once("error", (err) => {
     exited = true;
+    status = `could not start ${start.cmd}: ${err.code ?? "spawn failed"}`;
   });
+  const closed = new Promise((resolve) => child.once("close", () => resolve()));
   const pid = child.pid;
-  const lastLine = () => {
-    const lines = stderr.split(`
-`).map((l) => l.trim()).filter((l) => l !== "");
+  const lastLine = async () => {
+    if (exited || pid === undefined)
+      await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 500).unref())]);
+    let text = stderr;
+    if (rolled) {
+      const newline = text.indexOf(`
+`);
+      if (newline === -1)
+        return status;
+      text = text.slice(newline + 1);
+    }
+    const values = new Set([...Object.values(local), ...flags.map(([, value]) => value)]);
+    if (start.override)
+      values.add(start.override);
+    for (const [key, value] of Object.entries(env))
+      if (isSecretName(key) || value.includes("://"))
+        values.add(value);
+    for (const value of [...values])
+      for (const line of value.split(/[\r\n]+/))
+        values.add(line);
+    for (const value of [...values].sort((a, b) => b.length - a.length))
+      if (value)
+        text = text.replaceAll(value, "…");
+    const lines = scrubContent("stderr.yaml", text).content.split(`
+`).map((l) => l.trim()).filter(Boolean);
     const first = lines.find((l) => /error/i.test(l));
-    return [...new Set([first, lines[lines.length - 1]].filter((l) => l !== undefined))].join(" | ").slice(0, 400);
+    const tail = [...new Set([first, ...lines.slice(-3)].filter(Boolean))].join(" | ").slice(-400);
+    return [status, tail].filter(Boolean).join(": ");
   };
   return {
     base,
@@ -2716,7 +3175,7 @@ async function startApp(dir, io, start) {
     async waitUp(page) {
       const path = page ?? "/";
       if (pid === undefined)
-        return { ok: false, why: `${start.label} did not start.` };
+        return { ok: false, why: `The app did not start. ${await lastLine()}`.trim() };
       const until = Date.now() + START_WAIT_MS;
       let last = null;
       while (Date.now() < until && !exited) {
@@ -2728,7 +3187,8 @@ async function startApp(dir, io, start) {
         await sleep(300);
       }
       const said = last === null ? "did not answer" : `answered ${String(last.status)} at ${path}`;
-      return { ok: false, why: `The app ${said} on ${base} within ${String(START_WAIT_MS / 1000)} seconds${exited ? " (it stopped)" : ""}. ${lastLine()}`.trim() };
+      const when = exited ? "before it stopped" : `within ${String(START_WAIT_MS / 1000)} seconds`;
+      return { ok: false, why: `The app ${said} on ${base} ${when}. ${await lastLine()}`.trim() };
     },
     async stop() {
       try {
@@ -2878,7 +3338,7 @@ async function measureMemory(folder, io, args = []) {
     sampling = false;
     await loop;
     if (app.exited())
-      return fail(`The app stopped while it was measured. ${app.lastLine()}`.trim(), io);
+      return fail(`The app stopped while it was measured. ${await app.lastLine()}`.trim(), io);
     const toMi = (kib) => Math.ceil(kib / 1024);
     const peakMi = toMi(peakKib);
     const record = { idleMi: toMi(idleKib), peakMi, ...memorySizing(peakMi), urls: urls.length, ...start.stack === "static" ? { server: "static (nginx)" } : {}, measuredAt: new Date().toISOString() };
@@ -3371,6 +3831,7 @@ function finish2(dir, record, io) {
   io.print(JSON.stringify({ file, ...record }));
   return record.ok ? 0 : 1;
 }
+var envFlag = (arg) => arg === "--env" || arg.startsWith("--env=");
 async function verifyWeb(dir, io, args) {
   const record = { mode: "web", ok: false, routes: [], websocket: [], cron: [], results: [], assets: 0, browserPages: 0, failures: [], verifiedAt: new Date().toISOString() };
   const pages = args.filter((arg) => arg === "--page" || arg.startsWith("--page="));
@@ -3379,13 +3840,26 @@ async function verifyWeb(dir, io, args) {
     record.failures.push({ route: "", why: "Use --web with one local --page path, such as /dashboard, without a query or fragment." });
     return finish2(dir, record, io);
   }
+  const flags = [];
+  for (let i = 0;i < args.length; i++) {
+    const arg = args[i];
+    if (!envFlag(arg))
+      continue;
+    const pair = arg === "--env" ? args[++i] : arg.slice("--env=".length);
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s.exec(pair ?? "");
+    if (!match) {
+      record.failures.push({ route, why: "Use --env KEY=VALUE for each non-secret flag." });
+      return finish2(dir, record, io);
+    }
+    flags.push([match[1], match[2]]);
+  }
   record.routes.push(route);
   const start = startCommand(dir, io, flagValue(args, "--start"));
   if (start === null) {
     record.failures.push({ route, why: NO_START });
     return finish2(dir, record, io);
   }
-  const app = await startApp(dir, io, start);
+  const app = await startApp(dir, io, start, flags);
   try {
     const up = await app.waitUp(route);
     if (!up.ok) {
@@ -3402,7 +3876,7 @@ async function verifyWeb(dir, io, args) {
     else
       await checkBrowser(dir, app.base, record.routes, record, io);
     if (app.exited())
-      record.failures.push({ route, why: "the app stopped while it was checked" });
+      record.failures.push({ route, why: `the app stopped while it was checked. ${await app.lastLine()}`.trim() });
   } finally {
     await app.stop();
   }
@@ -3411,6 +3885,10 @@ async function verifyWeb(dir, io, args) {
 }
 async function verifyApp(folder, io, args = []) {
   const dir = folder === "" ? io.cwd : folder;
+  if (args.some(envFlag) && !args.includes("--web")) {
+    io.print("Use --env KEY=VALUE only with verify --web.");
+    return 2;
+  }
   if (args.some((arg) => arg === "--web" || arg === "--page" || arg.startsWith("--page=")))
     return verifyWeb(dir, io, args);
   const original = flagValue(args, "--original") ?? originalOf(io.readFile(join6(dir, ".dkod/migration.json"))) ?? dir;
@@ -3516,7 +3994,7 @@ async function verifyApp(folder, io, args = []) {
     record.assets = assets.length;
     await check(assets, false);
     if (app.exited())
-      record.failures.push({ route: "/", why: `the app stopped while it was checked. ${app.lastLine()}`.trim() });
+      record.failures.push({ route: "/", why: `the app stopped while it was checked. ${await app.lastLine()}`.trim() });
     const browse = pageRoutes(routes, html, io.readFile(join6(dir, "package.json")) !== null);
     if (browse.length === 0) {
       record.browserSkipped = "no HTML pages to open: checked the routes over HTTP only";
@@ -5713,7 +6191,7 @@ var USAGE = [
   "  node dkod-migrate.mjs install-files <the dk- app's folder>",
   `  node dkod-migrate.mjs memory <the dk- app's folder> [--seconds N] [--start "<command>"]`,
   `  node dkod-migrate.mjs verify <the dk- app's folder> [--original <folder>] [--start "<command>"]`,
-  '  node dkod-migrate.mjs verify <app folder> --web [--page /dashboard] [--start "<command>"]',
+  '  node dkod-migrate.mjs verify <app folder> --web [--page /dashboard] [--env KEY=VALUE]... [--start "<command>"]',
   "  node dkod-migrate.mjs preflight <the dk- app's folder> [--rules <file.json>]"
 ].join(`
 `);
